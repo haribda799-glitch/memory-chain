@@ -7,7 +7,7 @@ import { PrivyProvider } from '@privy-io/react-auth';
 import { WagmiProvider } from '@privy-io/wagmi';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { baseSepolia, mainnet, base } from 'viem/chains';
-import { wagmiConfig, WALLETCONNECT_METADATA, ACTIVE_CHAIN, IS_MAINNET } from './config/chains';
+import { wagmiConfig, WALLETCONNECT_PROJECT_ID, ACTIVE_CHAIN, IS_MAINNET } from './config/chains';
 
 const queryClient = new QueryClient();
 const SUPPORTED_CHAINS = IS_MAINNET
@@ -20,6 +20,7 @@ ReactDOM.createRoot(document.getElementById('root')).render(
       appId="cmriav2u300wd0cjnf2wy07xb"
       config={{
         loginMethods: ['email', 'wallet'],
+        walletConnectCloudProjectId: WALLETCONNECT_PROJECT_ID,
         // Putting ACTIVE_CHAIN first makes it Privy's defaultChain while keeping WalletConnect v2
         // namespaces optional (including mainnet/base) so Mobile MetaMask on Android/iOS never
         // rejects the pairing if the user has not pre-added the chain in MetaMask yet.
@@ -46,13 +47,12 @@ ReactDOM.createRoot(document.getElementById('root')).render(
         externalWallets: {
           walletConnect: {
             enabled: true,
-            metadata: WALLETCONNECT_METADATA,
           },
         },
-        metadata: WALLETCONNECT_METADATA,
         embeddedWallets: {
-          createOnLogin: 'users-without-wallets',
-          requireUserPasswordOnCreate: false,
+          ethereum: {
+            createOnLogin: 'users-without-wallets',
+          },
         },
       }}
     >

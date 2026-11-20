@@ -1,9 +1,9 @@
 import { useState, useEffect, useRef } from 'react';
-import { useReadContract, useWriteContract, useEstimateFeesPerGas, useChainId, usePublicClient, useAccount, useSwitchChain, useBalance } from 'wagmi';
+import { useReadContract, useWriteContract, useEstimateFeesPerGas, useChainId, usePublicClient, useSwitchChain, useBalance } from 'wagmi';
 import { parseEther, formatEther } from 'viem';
-import { usePrivy, useWallets } from '@privy-io/react-auth';
 import { CONTRACT_ABI } from '../config/contract';
 import { getContractAddress, getExplorerUrl, ACTIVE_CHAIN, ACTIVE_NETWORK_NAME } from '../config/chains';
+import { useActiveWallet, clearManualDisconnectFlag } from '../hooks/useActiveWallet';
 import { formatTxError, isUserRejection } from '../utils/txErrors';
 import {
   getActiveWalletChainId,
@@ -35,27 +35,36 @@ const RECEIPT_TIMEOUT_MS = 180_000;
 
 export default function LightCandleModal({ isOpen = false, onClose = () => {}, memorialId = 0, petName = '', onSuccess = () => {}, currentExpiry = 0 }) {
   const chainId = useChainId();
-  const contractAddress = getContractAddress(chainId);
-  const publicClient = usePublicClient();
-  const { address: wagmiAddress, isConnected, chain, chainId: accountChainId, connector } = useAccount();
+  const contractAddress = getContractAddress(ACTIVE_CHAIN.id);
+  const publicClient = usePublicClient({ chainId: ACTIVE_CHAIN.id });
   const { switchChainAsync } = useSwitchChain();
-  const { wallets } = useWallets();
-  const { user, authenticated, ready, login, connectWallet } = usePrivy();
-  const embeddedWallet = wallets.find((w) => w.walletClientType === 'privy');
-  const activeAddress = wagmiAddress || embeddedWallet?.address || user?.wallet?.address || wallets[0]?.address;
+  const {
+    wallets,
+    ready,
+    authenticated,
+    login,
+    connectWallet,
+    wagmiAddress,
+    isWagmiConnected: isConnected,
+    chain,
+    accountChainId,
+    connector,
+    activeAddress,
+  } = useActiveWallet();
 
-  const { data: balance } = useBalance({ address: activeAddress });
+  const { data: balance } = useBalance({ address: activeAddress, chainId: ACTIVE_CHAIN.id });
 
   const isBurning = currentExpiry > Math.floor(Date.now() / 1000);
 
   // Gas estimation with buffer
-  const { data: feeData } = useEstimateFeesPerGas();
+  const { data: feeData } = useEstimateFeesPerGas({ chainId: ACTIVE_CHAIN.id });
 
   // Read candle_price from contract
   const { data: candlePriceRaw } = useReadContract({
     address: contractAddress,
     abi: CONTRACT_ABI,
     functionName: 'candle_price',
+    chainId: ACTIVE_CHAIN.id,
   });
   const minCandlePriceWei = candlePriceRaw ? BigInt(candlePriceRaw) : 100000000000000n; // 0.0001 ETH
 
@@ -64,6 +73,7 @@ export default function LightCandleModal({ isOpen = false, onClose = () => {}, m
     address: contractAddress,
     abi: CONTRACT_ABI,
     functionName: 'candles_paused',
+    chainId: ACTIVE_CHAIN.id,
   });
   const isCandlesPaused = Boolean(candlesPaused);
 
@@ -201,13 +211,16 @@ export default function LightCandleModal({ isOpen = false, onClose = () => {}, m
     }
     try {
       if (activeWallet?.walletClientType === 'privy' || !isConnected || !connector) {
-        if (activeWallet?.switchChain) {
-          await activeWallet.switchChain(ACTIVE_CHAIN.id);
+        if (!activeWallet?.switchChain) {
+          throw new Error(`Please switch your wallet network to ${ACTIVE_NETWORK_NAME}.`);
         }
+        await activeWallet.switchChain(ACTIVE_CHAIN.id);
       } else if (isConnected && connector && switchChainAsync) {
         await switchChainAsync({ chainId: ACTIVE_CHAIN.id });
       } else if (activeWallet?.switchChain) {
         await activeWallet.switchChain(ACTIVE_CHAIN.id);
+      } else {
+        throw new Error(`Please switch your wallet network to ${ACTIVE_NETWORK_NAME}.`);
       }
       return true;
     } catch (switchErr) {
@@ -544,7 +557,7 @@ export default function LightCandleModal({ isOpen = false, onClose = () => {}, m
           {currentTxHash && (isConfirming || error) && (
             <p className="text-center text-[11px] text-[#8A7A6E]">
               <a
-                href={`${getExplorerUrl(chainId)}/tx/${currentTxHash}`}
+                href={`${getExplorerUrl(ACTIVE_CHAIN.id)}/tx/${currentTxHash}`}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="underline hover:text-[#8a4f36]"
@@ -573,7 +586,10 @@ export default function LightCandleModal({ isOpen = false, onClose = () => {}, m
             <div className="space-y-2.5">
               <button
                 type="button"
-                onClick={() => login({ loginMethods: ['email'] })}
+                onClick={() => {
+                  clearManualDisconnectFlag();
+                  login({ loginMethods: ['email'] });
+                }}
                 className="w-full py-3.5 rounded-[14px] font-bold text-xs uppercase tracking-widest transition-all duration-200 cursor-pointer bg-gradient-to-r from-[#D48C6F] to-[#c07a5d] text-white hover:shadow-[0_4px_16px_rgba(212,140,111,0.4)] flex items-center justify-center gap-2"
               >
                 <span className="material-symbols-outlined text-base">mail</span>
@@ -584,7 +600,10 @@ export default function LightCandleModal({ isOpen = false, onClose = () => {}, m
               </p>
               <button
                 type="button"
-                onClick={() => connectWallet()}
+                onClick={() => {
+                  clearManualDisconnectFlag();
+                  connectWallet();
+                }}
                 className="w-full py-2.5 rounded-[14px] font-semibold text-xs uppercase tracking-wider transition-all duration-200 cursor-pointer bg-white hover:bg-[#f5efe6] text-[#53433e] border border-[#d8c2ba] flex items-center justify-center gap-2"
               >
                 <span className="material-symbols-outlined text-base">account_balance_wallet</span>

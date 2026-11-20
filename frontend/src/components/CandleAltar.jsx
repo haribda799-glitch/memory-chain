@@ -64,7 +64,7 @@ export default function CandleAltar({
 
           {/* Subtitle for burning state */}
           <p
-            className="text-[11px] leading-snug text-[#7A6B60] text-center mt-1 tracking-wide"
+            className="text-[12.5px] sm:text-[13px] leading-snug text-[#4A4038] font-medium text-center mt-1 tracking-wide"
             style={{ fontFamily: "'Libre Caslon Text', Georgia, serif" }}
           >
             {totalCandles} {totalCandles === 1 ? 'candle' : 'candles'} burning together in loving memory
@@ -107,10 +107,10 @@ export default function CandleAltar({
             className="text-center leading-tight"
             style={{ fontFamily: "'Libre Caslon Text', Georgia, serif" }}
           >
-            <p className="text-[11.5px] text-[#7D6E62] italic tracking-wide">
+            <p className="text-[12.5px] sm:text-[13px] text-[#4A4038] italic font-medium tracking-wide">
               The flame has rested
             </p>
-            <p className="text-[10.5px] text-[#9A8B7E] tracking-wide mt-0.5">
+            <p className="text-[12px] text-[#5A5047] tracking-wide mt-0.5">
               {totalCandles} {totalCandles === 1 ? 'candle' : 'candles'} lit in loving memory
             </p>
           </div>

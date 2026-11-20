@@ -1,13 +1,13 @@
 import { useState, useCallback, useEffect, useMemo, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { useChainId, useWriteContract, useWaitForTransactionReceipt, useAccount, useReadContract, useBalance, useSwitchChain, usePublicClient } from 'wagmi';
-import { usePrivy, useWallets } from '@privy-io/react-auth';
+import { useChainId, useWriteContract, useWaitForTransactionReceipt, useReadContract, useBalance, useSwitchChain, usePublicClient } from 'wagmi';
 import { formatEther, decodeEventLog } from 'viem';
 import { CONTRACT_ABI } from '../config/contract';
 import { getContractAddress, getExplorerUrl, ACTIVE_CHAIN, ACTIVE_NETWORK_NAME, IS_MAINNET } from '../config/chains';
 import {
-  uploadToArweave, uploadJsonToArweave, buildNftMetadata,
+  ALLOWED_IMAGE_MIMES, uploadToArweave, uploadJsonToArweave, buildNftMetadata,
 } from '../utils/arweave';
+import { useActiveWallet, clearManualDisconnectFlag } from '../hooks/useActiveWallet';
 import { formatTxError, isUserRejection } from '../utils/txErrors';
 import {
   isMobileWithoutEthereum,
@@ -68,6 +68,9 @@ const INSUFFICIENT_FUNDS_MESSAGE = IS_MAINNET
   : `Insufficient ${ACTIVE_NETWORK_NAME} ETH to cover the creation fee plus network fees. Top up your wallet from a faucet and try again.`;
 const UNCONFIRMED_TX_MESSAGE = 'We could not confirm the transaction yet. It may still succeed — please check the block explorer before retrying.';
 const EXPLORER_BASE_URL = getExplorerUrl(ACTIVE_CHAIN.id);
+
+const getDraftStorageKey = (owner) =>
+  owner ? `draft_memorial_${String(owner).trim().toLowerCase()}` : '';
 
 function getUtf8ByteLength(value) {
   return new TextEncoder().encode(value || '').length;
@@ -387,21 +390,27 @@ async function withTfScope(fn) {
 }
 
 export default function CreateMemorial() {
-  const { ready, authenticated, connectWallet, login, user } = usePrivy();
-  const { wallets } = useWallets();
   const chainId = useChainId();
   const navigate = useNavigate();
-  const contractAddress = getContractAddress(chainId);
+  const contractAddress = getContractAddress(ACTIVE_CHAIN.id);
   const { switchChainAsync } = useSwitchChain();
   const publicClient = usePublicClient({ chainId: ACTIVE_CHAIN.id });
 
-  const embeddedWallet = wallets.find((w) => w.walletClientType === 'privy');
-  const externalWallet = wallets.find((w) => w.walletClientType !== 'privy');
-  const { address: wagmiAddress, connector, chain, chainId: accountChainId } = useAccount();
-  // Single source of truth for the signer: prefer the wagmi-connected account,
-  // or any connected Privy wallet (external MetaMask via connectWallet() or embedded wallet).
-  const activeUserAddress = wagmiAddress || externalWallet?.address || embeddedWallet?.address || wallets[0]?.address || user?.wallet?.address;
-  const { data: balance } = useBalance({ address: activeUserAddress });
+  const {
+    ready,
+    authenticated,
+    login,
+    connectWallet,
+    wallets,
+    activeAddress: activeUserAddress,
+    embeddedWallet,
+    externalWallet,
+    wagmiAddress,
+    connector,
+    chain,
+    accountChainId,
+  } = useActiveWallet();
+  const { data: balance } = useBalance({ address: activeUserAddress, chainId: ACTIVE_CHAIN.id });
   const isConnected = Boolean(activeUserAddress) || (ready && authenticated);
 
   // Form state
@@ -575,16 +584,36 @@ export default function CreateMemorial() {
   // Draft recovery state
   const [draft, setDraft] = useState(null);
 
-  // Persist (or clear, when `next` is null) the local draft and mirror it into state
-  const persistDraft = useCallback((next) => {
+  // Persist (or clear, when `next` is null) the owner-scoped local draft and mirror it into state
+  const persistDraft = useCallback((next, ownerOverride = '') => {
     try {
-      if (next) localStorage.setItem('draft_memorial', JSON.stringify(next));
-      else localStorage.removeItem('draft_memorial');
+      const targetOwner = String(ownerOverride || next?.owner || activeUserAddress || '').trim().toLowerCase();
+      const scopedKey = getDraftStorageKey(targetOwner);
+      if (next) {
+        if (scopedKey) {
+          localStorage.setItem(scopedKey, JSON.stringify({ ...next, owner: targetOwner }));
+        }
+        // Remove legacy unscoped key so another account on the same device never inherits it
+        localStorage.removeItem('draft_memorial');
+      } else {
+        if (scopedKey) localStorage.removeItem(scopedKey);
+        const legacyRaw = localStorage.getItem('draft_memorial');
+        if (legacyRaw) {
+          try {
+            const legacy = JSON.parse(legacyRaw);
+            if (!legacy?.owner || !targetOwner || String(legacy.owner).toLowerCase() === targetOwner) {
+              localStorage.removeItem('draft_memorial');
+            }
+          } catch {
+            localStorage.removeItem('draft_memorial');
+          }
+        }
+      }
     } catch (err) {
       console.warn('[Draft] Could not persist draft:', err);
     }
     setDraft(next);
-  }, []);
+  }, [activeUserAddress]);
 
   // Handle transaction receipt error: distinguish a real on-chain revert from a timeout / RPC failure
   useEffect(() => {
@@ -618,11 +647,13 @@ export default function CreateMemorial() {
         setUnconfirmedTxHash(null);
         // The tx definitively failed, so the saved draft can be resumed safely without double-paying
         try {
-          const saved = JSON.parse(localStorage.getItem('draft_memorial') || 'null');
+          const scopedKey = getDraftStorageKey(activeUserAddress);
+          const raw = (scopedKey && localStorage.getItem(scopedKey)) || localStorage.getItem('draft_memorial') || 'null';
+          const saved = JSON.parse(raw);
           if (saved && saved.pendingTxHash === failedHash) {
             const nextDraft = { ...saved };
             delete nextDraft.pendingTxHash;
-            persistDraft(nextDraft);
+            persistDraft(nextDraft, saved.owner || activeUserAddress);
           }
         } catch {
           // ignore malformed draft
@@ -642,7 +673,7 @@ export default function CreateMemorial() {
     return () => {
       cancelled = true;
     };
-  }, [isReceiptError, txHash, receiptError, publicClient, refetchReceipt, persistDraft]);
+  }, [isReceiptError, txHash, receiptError, publicClient, refetchReceipt, persistDraft, activeUserAddress]);
 
   // Complete reset of form state
   const resetFormState = useCallback(() => {
@@ -670,21 +701,51 @@ export default function CreateMemorial() {
     resetAiModeration();
   }, [clearPhotoState]);
 
-  // Initialize clean state and check for saved draft on mount
+  // Initialize clean form state on mount
   useEffect(() => {
     resetFormState();
+  }, [resetFormState]);
+
+  // Load saved draft strictly scoped to the active wallet owner
+  useEffect(() => {
+    const ownerLower = String(activeUserAddress || '').trim().toLowerCase();
+    if (!ownerLower) {
+      setDraft(null);
+      return;
+    }
     try {
-      const saved = localStorage.getItem('draft_memorial');
-      if (saved) {
-        const parsed = JSON.parse(saved);
+      const scopedKey = getDraftStorageKey(ownerLower);
+      const scopedRaw = scopedKey ? localStorage.getItem(scopedKey) : null;
+      if (scopedRaw) {
+        const parsed = JSON.parse(scopedRaw);
         if (parsed && parsed.metadataTxId && parsed.petName) {
           setDraft(parsed);
+          return;
         }
       }
+      // One-time safe migration from legacy unscoped draft ONLY if owner matches
+      const legacyRaw = localStorage.getItem('draft_memorial');
+      if (legacyRaw) {
+        const legacy = JSON.parse(legacyRaw);
+        if (
+          legacy &&
+          legacy.metadataTxId &&
+          legacy.petName &&
+          legacy.owner &&
+          String(legacy.owner).toLowerCase() === ownerLower
+        ) {
+          if (scopedKey) localStorage.setItem(scopedKey, JSON.stringify(legacy));
+          localStorage.removeItem('draft_memorial');
+          setDraft(legacy);
+          return;
+        }
+      }
+      setDraft(null);
     } catch (err) {
       console.warn('[Draft] Error loading draft:', err);
+      setDraft(null);
     }
-  }, [resetFormState]);
+  }, [activeUserAddress]);
 
   // Success = confirmed receipt of our tx, OR a memorial for this upload found on-chain (dedup recovery)
   const showSuccess = isSuccess || Boolean(recoveredMint);
@@ -724,6 +785,7 @@ export default function CreateMemorial() {
     address: contractAddress,
     abi: CONTRACT_ABI,
     functionName: 'creation_fee',
+    chainId: ACTIVE_CHAIN.id,
   });
   // Never fall back to a guessed fee: the contract requires msg.value == creation_fee exactly.
   const creationFee = typeof creationFeeRaw === 'bigint' ? creationFeeRaw : null;
@@ -735,6 +797,7 @@ export default function CreateMemorial() {
     address: contractAddress,
     abi: CONTRACT_ABI,
     functionName: 'creation_paused',
+    chainId: ACTIVE_CHAIN.id,
   });
   const isCreationPaused = Boolean(creationPaused);
 
@@ -933,14 +996,21 @@ export default function CreateMemorial() {
   const handlePhotoSelect = useCallback(async (file) => {
     if (!file) return;
     if (preparingLockRef.current || clearingLockRef.current) return;
+    const fileTypeLower = String(file.type || '').toLowerCase();
+    const fileNameLower = String(file.name || '').toLowerCase();
+    if (fileTypeLower.includes('svg') || /\.svgz?$/i.test(fileNameLower)) {
+      setError('SVG files are not supported. Please select a JPG, PNG, WebP, GIF, or HEIC photo.');
+      resetFileInput();
+      return;
+    }
     // Multiplatform image validation (Android virtual picker, downloaded WebP/AVIF with .jpg, iOS HEIC, Desktop)
     const looksLikeImage = Boolean(
-      file.type?.startsWith('image/') ||
-      /\.(jpe?g|jfif|png|webp|avif|bmp|gif|heic|heif)$/i.test(file.name || '') ||
-      ((!file.type || file.type === 'application/octet-stream') && file.size > 0)
+      ALLOWED_IMAGE_MIMES.has(fileTypeLower) ||
+      /\.(jpe?g|jfif|png|webp|avif|bmp|gif|heic|heif)$/i.test(fileNameLower) ||
+      ((!fileTypeLower || fileTypeLower === 'application/octet-stream') && file.size > 0)
     );
     if (!looksLikeImage || file.size === 0) {
-      setError('Please select a valid image file (JPG, PNG, WebP, or HEIC)');
+      setError('Please select a valid image file (JPG, PNG, WebP, GIF, or HEIC)');
       resetFileInput();
       return;
     }
@@ -1138,13 +1208,16 @@ export default function CreateMemorial() {
     if (currentWalletChainId !== null && currentWalletChainId !== ACTIVE_CHAIN.id) {
       try {
         if (preferredWallet?.walletClientType === 'privy' || !connector) {
-          if (preferredWallet?.switchChain) {
-            await preferredWallet.switchChain(ACTIVE_CHAIN.id);
+          if (!preferredWallet?.switchChain) {
+            return `Please switch your wallet network to ${ACTIVE_NETWORK_NAME} to continue.`;
           }
+          await preferredWallet.switchChain(ACTIVE_CHAIN.id);
         } else if (switchChainAsync && connector) {
           await switchChainAsync({ chainId: ACTIVE_CHAIN.id });
         } else if (preferredWallet?.switchChain) {
           await preferredWallet.switchChain(ACTIVE_CHAIN.id);
+        } else {
+          return `Please switch your wallet network to ${ACTIVE_NETWORK_NAME} to continue.`;
         }
       } catch (switchErr) {
         console.error('[CreateMemorial] Failed to switch network:', switchErr);
@@ -1606,7 +1679,10 @@ export default function CreateMemorial() {
           <div className="pt-1 flex flex-col items-center gap-3">
             <button
               type="button"
-              onClick={() => login({ loginMethods: ['email'] })}
+              onClick={() => {
+                clearManualDisconnectFlag();
+                login({ loginMethods: ['email'] });
+              }}
               className="w-full inline-flex items-center justify-center gap-2 bg-[#8a4f36] hover:bg-[#723f2b] text-white px-7 py-3.5 rounded-2xl text-xs font-bold uppercase tracking-wider transition-all shadow-sm cursor-pointer"
             >
               <span className="material-symbols-outlined text-base">mail</span>
@@ -1626,7 +1702,10 @@ export default function CreateMemorial() {
 
             <button
               type="button"
-              onClick={() => connectWallet()}
+              onClick={() => {
+                clearManualDisconnectFlag();
+                connectWallet();
+              }}
               className="w-full inline-flex items-center justify-center gap-2 px-6 py-3 rounded-2xl text-xs font-semibold uppercase tracking-wider text-[#53433e] bg-white hover:bg-[#f5efe6] border border-[#d8c2ba] transition-colors cursor-pointer"
             >
               <span className="material-symbols-outlined text-base">account_balance_wallet</span>
@@ -1791,7 +1870,7 @@ export default function CreateMemorial() {
                 type="file"
                 autoComplete="off"
                 tabIndex={-1}
-                accept="image/jpeg,image/png,image/webp,image/gif,image/heic,image/heif,image/*"
+                accept="image/jpeg,image/png,image/webp,image/gif,image/heic,image/heif,image/avif,image/bmp"
                 className="sr-only"
                 style={{
                   position: 'absolute',

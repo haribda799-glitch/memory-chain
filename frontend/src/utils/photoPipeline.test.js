@@ -14,6 +14,11 @@ import {
   createAndSignAns104DataItem,
   buildNftMetadata,
   getArweaveUrl,
+  getArweaveExplorerUrl,
+  resolveSafeArweaveImageUrl,
+  sanitizeMemorialMetadata,
+  fetchSafeArweaveJson,
+  isValidArweaveTxId,
   ARWEAVE_GATEWAY,
 } from './arweave.js';
 
@@ -298,4 +303,123 @@ test('createAndSignAns104DataItem builds a valid ANS-104 DataItem (SignatureType
   assert.equal(meta.image, `ar://${id}`);
   assert.equal(getArweaveUrl(`ar://${id}`), `${ARWEAVE_GATEWAY}/${id}`);
   assert.equal(getArweaveUrl(id), `${ARWEAVE_GATEWAY}/${id}`);
+});
+
+test('getArweaveUrl, isValidArweaveTxId, and resolveSafeArweaveImageUrl reject arbitrary http(s), data, and javascript URLs', () => {
+  const validId = 'WRcLObZJuIiDLbGeO7GJOkgEle5cVbgsdwSPrEvCb8g';
+  assert.equal(isValidArweaveTxId(validId), true);
+  assert.equal(isValidArweaveTxId(`ar://${validId}`), true);
+  assert.equal(getArweaveUrl(`https://arweave.net/${validId}`), `${ARWEAVE_GATEWAY}/${validId}`);
+  assert.equal(getArweaveExplorerUrl(validId), `https://viewblock.io/arweave/tx/${validId}`);
+
+  for (const bad of [
+    'https://evil.com/payload.json',
+    'http://evil.com/tracker',
+    'data:text/html,<script>alert(1)</script>',
+    'javascript:alert(1)',
+    'ar://not-a-valid-tx-id',
+    '../../../etc/passwd',
+    12345,
+    null,
+  ]) {
+    assert.equal(getArweaveUrl(bad), '');
+    assert.equal(resolveSafeArweaveImageUrl(bad), '');
+    assert.equal(isValidArweaveTxId(bad), false);
+    assert.equal(getArweaveExplorerUrl(bad), '');
+  }
+});
+
+test('sanitizeMemorialMetadata normalizes hostile non-string/non-array payloads without throwing', () => {
+  const validId = 'WRcLObZJuIiDLbGeO7GJOkgEle5cVbgsdwSPrEvCb8g';
+  const hostile = sanitizeMemorialMetadata({
+    name: { evil: true },
+    image: 123,
+    attributes: 'bad-not-an-array',
+    description: { nested: true },
+    breed: 42,
+  });
+  assert.equal(hostile.name, '');
+  assert.equal(hostile.image, '');
+  assert.deepEqual(hostile.attributes, []);
+  assert.equal(hostile.description, '');
+  assert.equal(hostile.breed, '42');
+
+  const mixed = sanitizeMemorialMetadata({
+    image: `ar://${validId}`,
+    attributes: [null, 'str', { trait_type: 'Breed', value: 'Beagle' }, { trait_type: '', value: 'ignored' }],
+  });
+  assert.equal(mixed.image, `ar://${validId}`);
+  assert.deepEqual(mixed.attributes, [{ trait_type: 'Breed', value: 'Beagle' }]);
+
+  const externalImg = sanitizeMemorialMetadata({
+    image: 'https://attacker.example/pixel.png',
+  });
+  assert.equal(externalImg.image, '');
+});
+
+test('fetchSafeArweaveJson rejects HTML/SVG Content-Type and aborts oversized (> 64 KB) streams', async () => {
+  const validId = 'WRcLObZJuIiDLbGeO7GJOkgEle5cVbgsdwSPrEvCb8g';
+
+  const htmlRes = await fetchSafeArweaveJson(validId, {
+    fetchImpl: async () => new Response('<html><script>alert(1)</script></html>', {
+      status: 200,
+      headers: { 'content-type': 'text/html; charset=utf-8' },
+    }),
+  });
+  assert.equal(htmlRes, null);
+
+  const svgRes = await fetchSafeArweaveJson(validId, {
+    fetchImpl: async () => new Response('<svg onload="alert(1)"/>', {
+      status: 200,
+      headers: { 'content-type': 'image/svg+xml' },
+    }),
+  });
+  assert.equal(svgRes, null);
+
+  // Oversized streaming payload (> 65536 bytes) without Content-Length header
+  const bigChunk = new Uint8Array(40_000).fill(0x20);
+  const bigStream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(bigChunk);
+      controller.enqueue(bigChunk);
+      controller.close();
+    },
+  });
+  const bigRes = await fetchSafeArweaveJson(validId, {
+    maxBytes: 65_536,
+    fetchImpl: async () => new Response(bigStream, {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    }),
+  });
+  assert.equal(bigRes, null);
+
+  // Valid compact JSON succeeds and sanitizes
+  const okRes = await fetchSafeArweaveJson(validId, {
+    fetchImpl: async () => new Response(JSON.stringify({ name: 'Buddy', image: `ar://${validId}`, description: 'Good boy' }), {
+      status: 200,
+      headers: { 'content-type': 'application/json; charset=utf-8' },
+    }),
+  });
+  assert.equal(okRes.name, 'Buddy');
+  assert.equal(okRes.image, `ar://${validId}`);
+});
+
+test('detectImageMimeFromBytes and preparePhotoSequentially reject SVG payloads including disguised .jpg extensions', async () => {
+  clearSessionPhotoCache();
+  const svgText = '<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>';
+  const svgBytes = new TextEncoder().encode(svgText);
+
+  assert.equal(detectImageMimeFromBytes(svgBytes, { name: 'avatar.jpg', type: 'image/jpeg' }), '');
+  assert.equal(detectImageMimeFromBytes(svgBytes, { name: 'avatar.svg', type: 'image/svg+xml' }), '');
+
+  const disguisedFile = new File([svgBytes], 'pet_photo.jpg', {
+    type: 'image/jpeg',
+    lastModified: 1700000777000,
+  });
+
+  await assert.rejects(
+    () => preparePhotoSequentially(disguisedFile, { wakeupDelayMs: 0 }),
+    /SVG|Unsupported/i
+  );
 });

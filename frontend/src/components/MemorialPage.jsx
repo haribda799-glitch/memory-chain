@@ -1,10 +1,18 @@
 import { useParams, Link } from 'react-router-dom';
-import { usePrivy, useWallets } from '@privy-io/react-auth';
-import { useReadContract, useChainId, useAccount } from 'wagmi';
+import { useReadContract } from 'wagmi';
 import { useState, useEffect, useRef } from 'react';
 import { CONTRACT_ABI } from '../config/contract';
-import { getContractAddress, getExplorerUrl } from '../config/chains';
-import { getArweaveUrl, isMockTxId, TESTNET_TEMPORARY_STORAGE_NOTICE } from '../utils/arweave';
+import { ACTIVE_CHAIN, getContractAddress, getExplorerUrl } from '../config/chains';
+import {
+  extractArweaveTxId,
+  fetchSafeArweaveJson,
+  getArweaveExplorerUrl,
+  isMockTxId,
+  isValidArweaveTxId,
+  resolveSafeArweaveImageUrl,
+  TESTNET_TEMPORARY_STORAGE_NOTICE,
+} from '../utils/arweave';
+import { useActiveWallet } from '../hooks/useActiveWallet';
 import LightCandleModal from './LightCandleModal';
 import ReportModal from './ReportModal';
 import ShareModal from './ShareModal';
@@ -126,22 +134,17 @@ function MiniFlame({ delay = 0, unlit = false }) {
 
 export default function MemorialPage() {
   const { id } = useParams();
-  const chainId = useChainId();
-  const contractAddress = getContractAddress(chainId);
-  const explorerUrl = getExplorerUrl(chainId);
-  const tokenId = BigInt(id || 0);
+  const contractAddress = getContractAddress(ACTIVE_CHAIN.id);
+  const explorerUrl = getExplorerUrl(ACTIVE_CHAIN.id);
+  const isValidIdParam = typeof id === 'string' && /^[1-9]\d*$/.test(id);
+  const tokenId = isValidIdParam ? BigInt(id) : 0n;
 
-  const { user } = usePrivy();
-  const { wallets } = useWallets();
-
-  const { address: wagmiAddress } = useAccount();
-
-  const embeddedWallet = wallets.find((w) => w.walletClientType === 'privy');
-  // Same priority as the transaction modals (the wagmi-connected account signs the txs),
-  // so isOwner / isReported always refer to the address that actually sends transactions.
-  const userAddress = wagmiAddress || embeddedWallet?.address || user?.wallet?.address || wallets[0]?.address;
+  const { activeAddress: userAddress } = useActiveWallet();
 
   const [metadata, setMetadata] = useState(null);
+  const [isMetaLoading, setIsMetaLoading] = useState(true);
+  const [isImageLoaded, setIsImageLoaded] = useState(false);
+  const [hasImageError, setHasImageError] = useState(false);
   const [showCandleModal, setShowCandleModal] = useState(false);
   const [showReportModal, setShowReportModal] = useState(false);
   const [showShareModal, setShowShareModal] = useState(false);
@@ -157,10 +160,15 @@ export default function MemorialPage() {
   };
 
   const { data: memorialRaw, isLoading } = useReadContract({
-    address: contractAddress, abi: CONTRACT_ABI, functionName: 'memorials', args: [tokenId],
+    address: contractAddress,
+    abi: CONTRACT_ABI,
+    functionName: 'memorials',
+    args: [tokenId],
+    chainId: ACTIVE_CHAIN.id,
+    query: { enabled: isValidIdParam },
   });
 
-  const parsedMemorial = parseMemorial(memorialRaw, id);
+  const parsedMemorial = isValidIdParam ? parseMemorial(memorialRaw, id) : null;
   const isOwner = Boolean(
     userAddress &&
     parsedMemorial?.owner &&
@@ -168,7 +176,12 @@ export default function MemorialPage() {
   );
 
   const { data: isFlagged, refetch: refetchFlagged } = useReadContract({
-    address: contractAddress, abi: CONTRACT_ABI, functionName: 'is_memorial_flagged', args: [tokenId],
+    address: contractAddress,
+    abi: CONTRACT_ABI,
+    functionName: 'is_memorial_flagged',
+    args: [tokenId],
+    chainId: ACTIVE_CHAIN.id,
+    query: { enabled: isValidIdParam },
   });
 
   // Read moderation epoch and report weight from contract
@@ -177,7 +190,8 @@ export default function MemorialPage() {
     abi: CONTRACT_ABI,
     functionName: 'report_epoch',
     args: [tokenId],
-    query: { enabled: !!tokenId },
+    chainId: ACTIVE_CHAIN.id,
+    query: { enabled: isValidIdParam },
   });
 
   const { data: reportWeightRaw, refetch: refetchReportWeight } = useReadContract({
@@ -185,7 +199,8 @@ export default function MemorialPage() {
     abi: CONTRACT_ABI,
     functionName: 'report_weight',
     args: [tokenId],
-    query: { enabled: !!tokenId },
+    chainId: ACTIVE_CHAIN.id,
+    query: { enabled: isValidIdParam },
   });
 
   // Read has_reported check on-chain for the connected user
@@ -194,7 +209,8 @@ export default function MemorialPage() {
     abi: CONTRACT_ABI,
     functionName: 'has_reported',
     args: [tokenId, userAddress],
-    query: { enabled: !!userAddress && !!tokenId },
+    chainId: ACTIVE_CHAIN.id,
+    query: { enabled: isValidIdParam && Boolean(userAddress) },
   });
 
   const currentEpoch = Number(reportEpochRaw ?? parsedMemorial?.report_epoch ?? 0);
@@ -230,10 +246,20 @@ export default function MemorialPage() {
 
   // Read candle expiry from contract
   const { data: candleExpiryRaw, refetch: refetchExpiry } = useReadContract({
-    address: contractAddress, abi: CONTRACT_ABI, functionName: 'candle_expires_at', args: [tokenId],
+    address: contractAddress,
+    abi: CONTRACT_ABI,
+    functionName: 'candle_expires_at',
+    args: [tokenId],
+    chainId: ACTIVE_CHAIN.id,
+    query: { enabled: isValidIdParam },
   });
   const { data: totalCandlesRaw, refetch: refetchTotal } = useReadContract({
-    address: contractAddress, abi: CONTRACT_ABI, functionName: 'total_candles_lit', args: [tokenId],
+    address: contractAddress,
+    abi: CONTRACT_ABI,
+    functionName: 'total_candles_lit',
+    args: [tokenId],
+    chainId: ACTIVE_CHAIN.id,
+    query: { enabled: isValidIdParam },
   });
 
   // Live clock: re-rendering on every tick is what lets an expired flame go out without a manual page reload.
@@ -366,8 +392,9 @@ export default function MemorialPage() {
     refetchTotal();
   };
 
-  // 🕯️ DEBUG: log candle state whenever it changes
+  // 🕯️ DEBUG: log candle state whenever it changes (dev only)
   useEffect(() => {
+    if (!import.meta.env.DEV) return;
     console.log('🕯️ DEBUG CANDLE:');
     console.log('  - Memorial ID:', id);
     console.log('  - contractAddress:', contractAddress);
@@ -380,17 +407,56 @@ export default function MemorialPage() {
     console.log('  - Total Candles Lit:', totalCandles);
   }, [candleExpiryRaw, totalCandlesRaw, totalCandles, isBurning, now, candleExpiresAt, expiryTimestamp, contractAddress, id]);
 
-  // Fetch Arweave metadata JSON
+  // Fetch Arweave metadata JSON safely with schema validation & size limit
   useEffect(() => {
-    if (!parsedMemorial?.arweaveUri) return;
-    const txId = parsedMemorial.arweaveUri;
-    fetch(getArweaveUrl(txId))
-      .then(r => r.ok ? r.json() : null)
-      .then(json => json && setMetadata(json))
-      .catch(() => {});
-  }, [parsedMemorial?.arweaveUri]);
+    setMetadata(null);
+    setIsImageLoaded(false);
+    setHasImageError(false);
 
-  if (isLoading) {
+    if (!isValidIdParam) {
+      setIsMetaLoading(false);
+      return undefined;
+    }
+
+    if (isLoading) {
+      setIsMetaLoading(true);
+      return undefined;
+    }
+
+    const txId = parsedMemorial?.arweaveUri;
+    if (!txId || parsedMemorial?.isBanned || !isValidArweaveTxId(txId)) {
+      setIsMetaLoading(false);
+      return undefined;
+    }
+
+    let cancelled = false;
+    setIsMetaLoading(true);
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+
+    fetchSafeArweaveJson(txId, {
+      maxBytes: 65_536,
+      timeoutMs: 5000,
+      ...(controller ? { signal: controller.signal } : {}),
+    })
+      .then((json) => {
+        if (!cancelled && json) {
+          setMetadata(json);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) {
+          setIsMetaLoading(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      if (controller) controller.abort();
+    };
+  }, [id, isValidIdParam, isLoading, parsedMemorial?.arweaveUri, parsedMemorial?.isBanned]);
+
+  if (isValidIdParam && isLoading) {
     return (
       <div className="pt-[4.5rem] sm:pt-24 md:pt-32 pb-12 md:pb-16 min-h-screen bg-[#fbf9f6] animate-pulse">
         <div className="max-w-2xl mx-auto px-6 md:px-0 space-y-4 md:space-y-6">
@@ -405,7 +471,7 @@ export default function MemorialPage() {
     );
   }
 
-  if (!parsedMemorial) {
+  if (!isValidIdParam || !parsedMemorial) {
     return (
       <div className="pt-28 md:pt-32 pb-16 min-h-screen bg-[#fbf9f6] flex items-center justify-center px-6">
         <div className="text-center space-y-4">
@@ -423,14 +489,16 @@ export default function MemorialPage() {
     setShowShareModal(true);
   };
 
-  // Resolve image: handle ar:// URI scheme from production mints
-  const rawImage = metadata?.image || '';
-  const imageUrl = rawImage.startsWith('ar://')
-    ? getArweaveUrl(rawImage)
-    : rawImage;
+  // Resolve image strictly through validated Arweave gateway / own optimistic cache
+  const imageUrl = resolveSafeArweaveImageUrl(metadata?.image);
+  const showFallbackPortrait = !isMetaLoading && (!imageUrl || hasImageError);
+  const portraitSrc = showFallbackPortrait ? FALLBACK_PORTRAIT : imageUrl;
 
-  const attributes  = metadata?.attributes  || [];
-  const findAttr    = (trait) => attributes.find(a => a.trait_type === trait)?.value;
+  const attributes  = Array.isArray(metadata?.attributes) ? metadata.attributes : [];
+  const findAttr    = (trait) => attributes.find((a) => a?.trait_type === trait)?.value;
+
+  const validArweaveTxId = extractArweaveTxId(arweaveTxId);
+  const arweaveExplorerHref = getArweaveExplorerUrl(validArweaveTxId);
 
   // Strict priority for user-entered epitaph/bio/message over the generic fallback or technical testnet notice
   const isTechnicalNotice = (val) => {
@@ -584,12 +652,28 @@ export default function MemorialPage() {
                   style={{ borderRadius: ARCH_OUTER_RADIUS }}
                 >
                   <div className="relative w-full h-full overflow-hidden md:[border-radius:137px_137px_0.75rem_0.75rem]! lg:[border-radius:153px_153px_0.75rem_0.75rem]!" style={{ borderRadius: ARCH_INNER_RADIUS }}>
-                    <img
-                      alt={petName ? `Memorial for ${petName}` : 'Pet portrait'}
-                      className="w-full h-full object-cover"
-                      src={imageUrl || FALLBACK_PORTRAIT}
-                      onError={(e) => { e.currentTarget.src = FALLBACK_PORTRAIT; }}
-                    />
+                    {(isMetaLoading || (!isImageLoaded && !hasImageError)) && (
+                      <div
+                        aria-hidden="true"
+                        className="absolute inset-0 bg-[#efeeeb] animate-pulse"
+                      />
+                    )}
+                    {!isMetaLoading && portraitSrc && (
+                      <img
+                        alt={petName ? `Memorial for ${petName}` : 'Pet portrait'}
+                        className={`w-full h-full object-cover transition-opacity duration-300 ${
+                          isImageLoaded || hasImageError ? 'opacity-100' : 'opacity-0'
+                        }`}
+                        src={portraitSrc}
+                        onLoad={() => setIsImageLoaded(true)}
+                        onError={(e) => {
+                          setHasImageError(true);
+                          if (e.currentTarget.src !== FALLBACK_PORTRAIT) {
+                            e.currentTarget.src = FALLBACK_PORTRAIT;
+                          }
+                        }}
+                      />
+                    )}
                     {/* Warm bottom-up vignette so the altar flame reads with depth */}
                     <div
                       aria-hidden="true"
@@ -722,7 +806,14 @@ export default function MemorialPage() {
                   <p className="font-body-sm text-body-sm text-[#5A5047] md:text-xs md:text-stone-400">Secured forever on Arweave network.</p>
                   {arweaveTxId && (
                     <p className="font-body-sm text-body-sm text-[#5A5047] font-mono mt-1 text-xs md:mt-0.5 md:text-stone-400 md:truncate">
-                      Decentralized Ledger ID: <a href={getArweaveUrl(arweaveTxId)} target="_blank" rel="noopener noreferrer" className="hover:text-primary transition-colors">{arweaveTxId.slice(0, 10)}…{arweaveTxId.slice(-6)}</a>
+                      Decentralized Ledger ID:{' '}
+                      {arweaveExplorerHref ? (
+                        <a href={arweaveExplorerHref} target="_blank" rel="noopener noreferrer" className="hover:text-primary transition-colors">
+                          {validArweaveTxId.slice(0, 10)}…{validArweaveTxId.slice(-6)}
+                        </a>
+                      ) : (
+                        <span>{arweaveTxId.slice(0, 10)}…{arweaveTxId.slice(-6)}</span>
+                      )}
                     </p>
                   )}
                   {owner && (

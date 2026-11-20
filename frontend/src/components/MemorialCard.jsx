@@ -1,25 +1,28 @@
 import { useState, useEffect, useRef } from 'react';
 import { Link } from 'react-router-dom';
-import { useReadContract, useWriteContract, useAccount, useEstimateFeesPerGas, useChainId, usePublicClient } from 'wagmi';
-import { usePrivy, useWallets } from '@privy-io/react-auth';
-import { getArweaveUrl } from '../utils/arweave';
+import { useReadContract, useWriteContract, useChainId, usePublicClient, useSwitchChain } from 'wagmi';
+import {
+  fetchSafeArweaveJson,
+  isValidArweaveTxId,
+  resolveSafeArweaveImageUrl,
+  sanitizeMemorialMetadata,
+} from '../utils/arweave';
 import { CONTRACT_ABI } from '../config/contract';
-import { getContractAddress } from '../config/chains';
+import { ACTIVE_CHAIN, ACTIVE_NETWORK_NAME, getContractAddress } from '../config/chains';
 import { useNow } from '../hooks/useNow';
+import { useActiveWallet } from '../hooks/useActiveWallet';
+import { formatTxError } from '../utils/txErrors';
+import {
+  getActiveWalletChainId,
+  setTxInProgress,
+  resolveActivePrivyWallet,
+  sendContractWithPrivyFallback,
+} from '../utils/mobileWallet';
 import CandleAltar from './CandleAltar';
+import LightCandleModal from './LightCandleModal';
 import ReportModal from './ReportModal';
 
 const PLACEHOLDER = 'https://images.unsplash.com/photo-1544568100-847a948585b9?auto=format&fit=crop&w=800&q=80';
-
-/**
- * Resolve any Arweave image URL to a displayable HTTP URL.
- * Handles ar://, http://, https:// and plain txId-based URLs.
- */
-function resolveImageUrl(raw) {
-  if (!raw) return '';
-  if (raw.startsWith('ar://')) return getArweaveUrl(raw);
-  return raw;
-}
 
 export default function MemorialCard({
   tokenId,
@@ -34,16 +37,17 @@ export default function MemorialCard({
   isOwner,
   isTogglingVisibility,
   onToggleVisibility,
-  ownerAddress,
   refetch,
   onUpdate,
+  refetchCandles,
   species: propSpecies,
   category: propCategory,
   breed: propBreed,
   memorial,
+  contractOwner: propContractOwner,
+  reportWeight: propReportWeight,
   candleExpiresAt: propCandleExpiresAt,
   totalCandlesLit: propTotalCandlesLit,
-  activeCount: propActiveCount,
   now: propNow,
 }) {
   // Shared clock (unix seconds) supplied by the page so all cards tick together on one timer.
@@ -54,231 +58,196 @@ export default function MemorialCard({
   const isPublic = Boolean(isPublicRaw);
 
   const txId = arweaveUri || arweaveTxId || '';
-  const [metadata, setMetadata] = useState(null);
-  const [, setIsMetaLoading] = useState(Boolean(txId));
+  const initialMeta = memorial?.isMetadataLoaded
+    ? (memorial.metadata ? sanitizeMemorialMetadata(memorial.metadata) : null)
+    : null;
+  const [metadata, setMetadata] = useState(initialMeta);
+  const [isMetaLoading, setIsMetaLoading] = useState(
+    Boolean(txId) && !memorial?.isMetadataLoaded && !isBanned && !isHidden && isValidArweaveTxId(txId),
+  );
+  const [isImageLoaded, setIsImageLoaded] = useState(false);
+  const [hasImageError, setHasImageError] = useState(false);
   const [isMenuOpen, setIsMenuOpen] = useState(false);
+  const [showCandleModal, setShowCandleModal] = useState(false);
   const [showReportModal, setShowReportModal] = useState(false);
+  const [localExtraCandles, setLocalExtraCandles] = useState(0);
+  const [localOptimisticExpiry, setLocalOptimisticExpiry] = useState(null);
   const [isMining, setIsMining] = useState(false);
   const menuRef = useRef(null);
 
   const chainId = useChainId();
-  const contractAddress = getContractAddress(chainId);
-  const publicClient = usePublicClient();
+  const contractAddress = getContractAddress(ACTIVE_CHAIN.id);
+  const publicClient = usePublicClient({ chainId: ACTIVE_CHAIN.id });
+  const { switchChainAsync } = useSwitchChain();
 
-  const { address: wagmiAddress, connector } = useAccount();
-  const { wallets } = useWallets();
-  const { user } = usePrivy();
-  const embeddedWallet = wallets.find((w) => w.walletClientType === 'privy');
-  const activeAddress = wagmiAddress || embeddedWallet?.address || user?.wallet?.address || wallets[0]?.address;
+  const { wallets, activeAddress, connector, chain, accountChainId } = useActiveWallet();
 
-  // Read contract owner (Admin)
-  const { data: contractOwner } = useReadContract({
+  // Read contract owner (Admin) only when not supplied by parent page
+  const { data: fetchedContractOwner } = useReadContract({
     address: contractAddress,
     abi: CONTRACT_ABI,
     functionName: 'owner',
+    chainId: ACTIVE_CHAIN.id,
+    query: {
+      enabled: propContractOwner === undefined,
+    },
   });
+  const contractOwner = propContractOwner ?? fetchedContractOwner;
 
   const isAdmin = !!activeAddress && !!contractOwner && contractOwner.toLowerCase() === activeAddress.toLowerCase();
 
-  // Read report weight for this memorial
+  // Read report weight only when not supplied by parent page
   const { data: reportWeightRaw, refetch: refetchReportCount } = useReadContract({
     address: contractAddress,
     abi: CONTRACT_ABI,
     functionName: 'report_weight',
     args: [BigInt(tokenId)],
+    chainId: ACTIVE_CHAIN.id,
+    query: {
+      enabled: propReportWeight === undefined,
+    },
   });
 
-  const reportWeight = Number(reportWeightRaw || 0);
+  const reportWeight = Number(propReportWeight ?? reportWeightRaw ?? 0);
   const hasReports = reportWeight > 0 || Boolean(isFlagged) || Boolean(isBanned);
   const isBannedEffective = Boolean(isBanned) || Boolean(isHidden);
 
   const { writeContractAsync, isPending: isAdminPending } = useWriteContract();
-  const { data: feeData } = useEstimateFeesPerGas();
 
-  const handleAdminDismiss = async (e) => {
+  const executeAdminAction = async (e, functionName, actionLabel) => {
     if (e) {
       e.preventDefault();
       e.stopPropagation();
     }
-    if (!connector) {
-      console.error("Wallet connector is missing or Privy was blocked.");
-      alert("Wallet connection failed. Please disable your adblocker or reconnect your wallet.");
+    if (isMining || isAdminPending) return;
+    if (!activeAddress) {
+      alert('Please connect your wallet first.');
       return;
     }
+
+    const activeWallet = resolveActivePrivyWallet(wallets, activeAddress);
+    if (!connector && !activeWallet) {
+      console.error('Wallet connector is missing or Privy was blocked.');
+      alert('Wallet connection failed. Please disable your adblocker or reconnect your wallet.');
+      return;
+    }
+
     setIsMining(true);
+    setTxInProgress(true);
     try {
-      const gasConfig = {};
-      if (feeData?.maxFeePerGas) {
-        gasConfig.maxFeePerGas = (feeData.maxFeePerGas * 130n) / 100n;
-      }
-      if (feeData?.maxPriorityFeePerGas) {
-        gasConfig.maxPriorityFeePerGas = (feeData.maxPriorityFeePerGas * 130n) / 100n;
+      const currentWalletChainId = await getActiveWalletChainId({
+        chain,
+        accountChainId,
+        wallet: activeWallet,
+        connector,
+        fallbackChainId: chainId,
+      });
+
+      if (currentWalletChainId !== null && currentWalletChainId !== ACTIVE_CHAIN.id) {
+        try {
+          if (activeWallet?.walletClientType === 'privy' || !connector) {
+            if (!activeWallet?.switchChain) {
+              throw new Error(`Please switch your wallet network to ${ACTIVE_NETWORK_NAME}.`);
+            }
+            await activeWallet.switchChain(ACTIVE_CHAIN.id);
+          } else if (switchChainAsync && connector) {
+            await switchChainAsync({ chainId: ACTIVE_CHAIN.id });
+          } else if (activeWallet?.switchChain) {
+            await activeWallet.switchChain(ACTIVE_CHAIN.id);
+          } else {
+            throw new Error(`Please switch your wallet network to ${ACTIVE_NETWORK_NAME}.`);
+          }
+        } catch (switchErr) {
+          console.error(`[Admin] Failed to switch network for ${actionLabel}:`, switchErr);
+          alert(formatTxError(switchErr, `Please switch to ${ACTIVE_NETWORK_NAME} in your wallet.`));
+          return;
+        }
       }
 
-      const tx = await writeContractAsync({
-        address: contractAddress,
-        abi: CONTRACT_ABI,
-        functionName: 'dismiss_reports',
-        args: [BigInt(tokenId)],
-        account: activeAddress,
+      const gasConfig = {};
+      try {
+        const feeData = await publicClient?.estimateFeesPerGas();
+        if (feeData?.maxFeePerGas) {
+          gasConfig.maxFeePerGas = (feeData.maxFeePerGas * 130n) / 100n;
+        }
+        if (feeData?.maxPriorityFeePerGas) {
+          gasConfig.maxPriorityFeePerGas = (feeData.maxPriorityFeePerGas * 130n) / 100n;
+        }
+      } catch {
+        // Let wallet estimate fees if RPC fee estimation fails
+      }
+
+      const tx = await sendContractWithPrivyFallback({
+        writeContractAsync,
         connector,
-        ...gasConfig,
+        wallets,
+        activeAddress,
+        txParams: {
+          address: contractAddress,
+          abi: CONTRACT_ABI,
+          functionName,
+          args: [BigInt(tokenId)],
+          chainId: ACTIVE_CHAIN.id,
+          ...gasConfig,
+        },
       });
-      console.log('[Admin] Dismiss reports tx submitted:', tx);
+      console.log(`[Admin] ${actionLabel} tx submitted:`, tx);
 
       if (publicClient && tx) {
         await publicClient.waitForTransactionReceipt({ hash: tx });
-        console.log('[Admin] Dismiss reports tx mined!');
+        console.log(`[Admin] ${actionLabel} tx mined!`);
       }
 
       if (refetchReportCount) await refetchReportCount();
       if (typeof refetch === 'function') await refetch();
       if (typeof onUpdate === 'function') await onUpdate();
     } catch (err) {
-      console.error('[Admin] Dismiss failed — full error:', err);
-      console.error('[Admin] shortMessage:', err?.shortMessage);
-      console.error('[Admin] cause:', err?.cause);
-      console.error('[Admin] metaMessages:', err?.metaMessages);
-      const reason = err?.shortMessage || err?.metaMessages?.[0] || err?.message || 'Dismiss failed';
-      alert(`[Admin Dismiss Error]\n${reason}`);
+      console.error(`[Admin] ${actionLabel} failed:`, err);
+      const reason = formatTxError(err, `${actionLabel} failed`);
+      alert(`[Admin ${actionLabel} Error]\n${reason}`);
     } finally {
+      setTxInProgress(false);
       setIsMining(false);
     }
   };
 
-  const handleAdminBan = async (e) => {
-    if (e) {
-      e.preventDefault();
-      e.stopPropagation();
-    }
-    if (!connector) {
-      console.error("Wallet connector is missing or Privy was blocked.");
-      alert("Wallet connection failed. Please disable your adblocker or reconnect your wallet.");
-      return;
-    }
-    setIsMining(true);
-    try {
-      const gasConfig = {};
-      if (feeData?.maxFeePerGas) {
-        gasConfig.maxFeePerGas = (feeData.maxFeePerGas * 130n) / 100n;
-      }
-      if (feeData?.maxPriorityFeePerGas) {
-        gasConfig.maxPriorityFeePerGas = (feeData.maxPriorityFeePerGas * 130n) / 100n;
-      }
-
-      const tx = await writeContractAsync({
-        address: contractAddress,
-        abi: CONTRACT_ABI,
-        functionName: 'force_ban',
-        args: [BigInt(tokenId)],
-        account: activeAddress,
-        connector,
-        ...gasConfig,
-      });
-      console.log('[Admin] Force ban tx submitted:', tx);
-
-      if (publicClient && tx) {
-        await publicClient.waitForTransactionReceipt({ hash: tx });
-        console.log('[Admin] Force ban tx mined!');
-      }
-
-      if (refetchReportCount) await refetchReportCount();
-      if (typeof refetch === 'function') await refetch();
-      if (typeof onUpdate === 'function') await onUpdate();
-    } catch (err) {
-      console.error('[Admin] Force ban failed — full error:', err);
-      console.error('[Admin] shortMessage:', err?.shortMessage);
-      console.error('[Admin] cause:', err?.cause);
-      console.error('[Admin] metaMessages:', err?.metaMessages);
-      const reason = err?.shortMessage || err?.metaMessages?.[0] || err?.message || 'Force ban failed';
-      alert(`[Admin Ban Error]\n${reason}`);
-    } finally {
-      setIsMining(false);
-    }
-  };
-
-  const handleAdminUnban = async (e) => {
-    if (e) {
-      e.preventDefault();
-      e.stopPropagation();
-    }
-    if (!connector) {
-      console.error("Wallet connector is missing or Privy was blocked.");
-      alert("Wallet connection failed. Please disable your adblocker or reconnect your wallet.");
-      return;
-    }
-    setIsMining(true);
-    try {
-      const gasConfig = {};
-      if (feeData?.maxFeePerGas) {
-        gasConfig.maxFeePerGas = (feeData.maxFeePerGas * 130n) / 100n;
-      }
-      if (feeData?.maxPriorityFeePerGas) {
-        gasConfig.maxPriorityFeePerGas = (feeData.maxPriorityFeePerGas * 130n) / 100n;
-      }
-
-      const tx = await writeContractAsync({
-        address: contractAddress,
-        abi: CONTRACT_ABI,
-        functionName: 'unban_memorial',
-        args: [BigInt(tokenId)],
-        account: activeAddress,
-        connector,
-        ...gasConfig,
-      });
-      console.log('[Admin] Unban tx submitted:', tx);
-
-      if (publicClient && tx) {
-        await publicClient.waitForTransactionReceipt({ hash: tx });
-        console.log('[Admin] Unban tx mined!');
-      }
-
-      if (refetchReportCount) await refetchReportCount();
-      if (typeof refetch === 'function') await refetch();
-      if (typeof onUpdate === 'function') await onUpdate();
-    } catch (err) {
-      console.error('[Admin] Unban failed — full error:', err);
-      console.error('[Admin] shortMessage:', err?.shortMessage);
-      console.error('[Admin] cause:', err?.cause);
-      console.error('[Admin] metaMessages:', err?.metaMessages);
-      const reason = err?.shortMessage || err?.metaMessages?.[0] || err?.message || 'Unban failed';
-      alert(`[Admin Unban Error]\n${reason}`);
-    } finally {
-      setIsMining(false);
-    }
-  };
+  const handleAdminDismiss = (e) => executeAdminAction(e, 'dismiss_reports', 'Dismiss');
+  const handleAdminBan = (e) => executeAdminAction(e, 'force_ban', 'Force Ban');
+  const handleAdminUnban = (e) => executeAdminAction(e, 'unban_memorial', 'Unban');
 
   // Read candle expiry from contract (skipped if provided via props)
-  const { data: candleExpiryRaw } = useReadContract({
+  const { data: candleExpiryRaw, refetch: refetchCandleExpiry } = useReadContract({
     address: contractAddress,
     abi: CONTRACT_ABI,
     functionName: 'candle_expires_at',
     args: [BigInt(tokenId)],
+    chainId: ACTIVE_CHAIN.id,
     query: {
       enabled: propCandleExpiresAt === undefined,
     },
   });
 
   // Read total candles lit from contract (skipped if provided via props)
-  const { data: totalCandlesRaw } = useReadContract({
+  const { data: totalCandlesRaw, refetch: refetchTotalCandles } = useReadContract({
     address: contractAddress,
     abi: CONTRACT_ABI,
     functionName: 'total_candles_lit',
     args: [BigInt(tokenId)],
+    chainId: ACTIVE_CHAIN.id,
     query: {
       enabled: propTotalCandlesLit === undefined,
     },
   });
 
   const now = propNow ?? ownNow;
-  const candleExpiresAt = Number(
+  const onchainExpiresAt = Number(
     propCandleExpiresAt ??
     candleExpiryRaw ??
     memorial?.candle_expires_at ??
     memorial?.candleExpiresAt ??
     0
   );
-  const totalCandlesLit = Number(
+  const onchainTotalCandles = Number(
     propTotalCandlesLit ??
     totalCandlesRaw ??
     memorial?.total_candles_lit ??
@@ -286,7 +255,53 @@ export default function MemorialCard({
     memorial?.candleCount ??
     0
   );
+
+  const lastOnchainTotalRef = useRef(onchainTotalCandles);
+  useEffect(() => {
+    setLocalExtraCandles(0);
+    setLocalOptimisticExpiry(null);
+    lastOnchainTotalRef.current = 0;
+  }, [tokenId]);
+
+  useEffect(() => {
+    if (onchainTotalCandles > lastOnchainTotalRef.current) {
+      setLocalExtraCandles(0);
+      setLocalOptimisticExpiry(null);
+      lastOnchainTotalRef.current = onchainTotalCandles;
+    }
+  }, [onchainTotalCandles]);
+
+  const candleExpiresAt = localOptimisticExpiry !== null
+    ? Math.max(onchainExpiresAt, localOptimisticExpiry)
+    : onchainExpiresAt;
+  const totalCandlesLit = onchainTotalCandles + localExtraCandles;
   const isBurning = candleExpiresAt > now;
+
+  const handleCandleLit = (payload = 1) => {
+    const currentNow = Math.floor(Date.now() / 1000);
+    const tierDurations = { 1: 3600, 2: 18000, 3: 43200, 4: 86400 };
+    let duration = 3600;
+    if (payload && typeof payload === 'object') {
+      duration = payload.type === 'tier' && tierDurations[payload.tier]
+        ? tierDurations[payload.tier]
+        : Math.max(3600, Number(payload.seconds) || 3600);
+    } else if (typeof payload === 'number') {
+      duration = tierDurations[payload] ?? (payload >= 3600 ? payload : 3600);
+    }
+
+    const baseStart = (localOptimisticExpiry && localOptimisticExpiry > currentNow)
+      ? localOptimisticExpiry
+      : (onchainExpiresAt > currentNow ? onchainExpiresAt : currentNow);
+    const nextExpiry = baseStart + duration;
+
+    setLocalExtraCandles((prev) => prev + 1);
+    setLocalOptimisticExpiry(nextExpiry);
+
+    refetchCandleExpiry();
+    refetchTotalCandles();
+    if (typeof refetchCandles === 'function') refetchCandles();
+    if (typeof onUpdate === 'function') onUpdate();
+  };
 
   // Close dropdown on click outside
   useEffect(() => {
@@ -300,23 +315,32 @@ export default function MemorialCard({
     return () => document.removeEventListener('click', handleClickOutside);
   }, [isMenuOpen]);
 
-  // Fetch Arweave metadata JSON so we can show real photo, dates, species, breed
+  // Reuse already-loaded metadata from useMemorials; only fetch safely in standalone mode
   useEffect(() => {
-    if (!txId) {
+    setIsImageLoaded(false);
+    setHasImageError(false);
+
+    if (memorial?.isMetadataLoaded) {
+      setMetadata(memorial.metadata ? sanitizeMemorialMetadata(memorial.metadata) : null);
       setIsMetaLoading(false);
-      return;
+      return undefined;
     }
+
+    setMetadata(null);
+    if (!txId || isBannedEffective || !isValidArweaveTxId(txId)) {
+      setIsMetaLoading(false);
+      return undefined;
+    }
+
     let isCancelled = false;
     setIsMetaLoading(true);
-
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timeoutId = setTimeout(() => {
-      if (controller) controller.abort();
-      if (!isCancelled) setIsMetaLoading(false);
-    }, 4000);
 
-    fetch(getArweaveUrl(txId), { ...(controller ? { signal: controller.signal } : {}) })
-      .then((r) => (r.ok ? r.json() : null))
+    fetchSafeArweaveJson(txId, {
+      maxBytes: 65_536,
+      timeoutMs: 4000,
+      ...(controller ? { signal: controller.signal } : {}),
+    })
       .then((json) => {
         if (!isCancelled && json) {
           setMetadata(json);
@@ -326,7 +350,6 @@ export default function MemorialCard({
         console.warn(`[MemorialCard] Metadata fetch error for #${tokenId}:`, err);
       })
       .finally(() => {
-        clearTimeout(timeoutId);
         if (!isCancelled) {
           setIsMetaLoading(false);
         }
@@ -334,14 +357,14 @@ export default function MemorialCard({
 
     return () => {
       isCancelled = true;
-      clearTimeout(timeoutId);
       if (controller) controller.abort();
     };
-  }, [txId, tokenId]);
+  }, [txId, tokenId, isBannedEffective, memorial?.isMetadataLoaded, memorial?.metadata]);
 
   // --- Image ---
-  const rawImage  = metadata?.image || '';
-  const imageUrl  = resolveImageUrl(rawImage) || (txId ? getArweaveUrl(txId) : '');
+  const imageUrl = resolveSafeArweaveImageUrl(metadata?.image);
+  const showFallbackImage = !isMetaLoading && (!imageUrl || hasImageError);
+  const displayImageUrl = showFallbackImage ? PLACEHOLDER : imageUrl;
 
   // --- Dates ---
   const attrs       = Array.isArray(metadata?.attributes) ? metadata.attributes : [];
@@ -379,16 +402,32 @@ export default function MemorialCard({
   return (
     <>
       <div className="bg-surface rounded-[16px] border border-outline-variant/20 overflow-hidden group hover:shadow-sm transition-shadow duration-300 flex flex-col h-full">
-        <Link to={`/memorial/${tokenId}`} className="no-underline flex flex-col flex-grow">
-          {/* Photo */}
-          <div className="relative h-64 shrink-0 overflow-hidden">
-            <img
-              src={imageUrl || PLACEHOLDER}
-              alt={`Memorial for ${petName}`}
-              className="w-full h-full object-cover transition-transform duration-700 group-hover:scale-105"
-              loading="lazy"
-              onError={(e) => { e.currentTarget.src = PLACEHOLDER; }}
-            />
+        {/* Photo Link */}
+        <Link to={`/memorial/${tokenId}`} className="no-underline block shrink-0">
+          <div className="relative h-64 shrink-0 overflow-hidden bg-[#efeeeb]">
+            {(isMetaLoading || (!isImageLoaded && !hasImageError)) && (
+              <div
+                aria-hidden="true"
+                className="absolute inset-0 bg-[#efeeeb] animate-pulse"
+              />
+            )}
+            {!isMetaLoading && displayImageUrl && (
+              <img
+                src={displayImageUrl}
+                alt={`Memorial for ${petName}`}
+                className={`w-full h-full object-cover transition-all duration-700 group-hover:scale-105 ${
+                  isImageLoaded || hasImageError ? 'opacity-100' : 'opacity-0'
+                }`}
+                loading="lazy"
+                onLoad={() => setIsImageLoaded(true)}
+                onError={(e) => {
+                  setHasImageError(true);
+                  if (e.currentTarget.src !== PLACEHOLDER) {
+                    e.currentTarget.src = PLACEHOLDER;
+                  }
+                }}
+              />
+            )}
 
             {/* Top-Left Status Badge */}
             <div className="absolute top-3 left-3 z-10 flex flex-col gap-2">
@@ -404,136 +443,173 @@ export default function MemorialCard({
                 </div>
               ) : null}
             </div>
-
-            {/* Top-Right Unlisted Badge */}
-            {isPublic === false && (
-              <div className="absolute top-3 right-3 flex items-center gap-2 z-10">
-                <div
-                  className="px-2.5 py-1 rounded-full bg-black/60 backdrop-blur-md text-white/95 text-[11px] font-semibold flex items-center gap-1 shadow-md uppercase tracking-wider"
-                  title="Private/Unlisted Memorial (Hidden from Public Gallery)"
-                >
-                  <span className="material-symbols-outlined text-xs">lock</span>
-                  <span>Private/Unlisted</span>
-                </div>
-              </div>
-            )}
-          </div>
-
-          {/* Card Body */}
-          <div className="p-6 flex flex-col flex-grow">
-            <div className="flex justify-between items-start mb-4">
-              <div className="flex-1 min-w-0 pr-2">
-                <h3 className="font-headline-sm text-headline-sm text-on-surface">
-                  {petName || `Memorial #${tokenId}`}
-                </h3>
-                {displayDate && (
-                  <p className="font-body-sm text-body-sm text-on-surface-variant mt-1">{displayDate}</p>
-                )}
-                {/* Dynamic species / breed badges (only shown when species or breed is actually set) */}
-                {(cleanSpecies || breed) && (
-                  <div className="flex flex-wrap gap-2 mt-2">
-                    {cleanSpecies && (
-                      <span className="px-3 py-1 rounded-full bg-secondary-container text-on-secondary-container font-label-md text-label-md text-[10px] tracking-wider uppercase">
-                        {cleanSpecies.toUpperCase()}
-                      </span>
-                    )}
-                    {breed && (
-                      <span className="px-3 py-1 rounded-full bg-secondary-container text-on-secondary-container font-label-md text-label-md text-[10px] tracking-wider uppercase">
-                        {breed}
-                      </span>
-                    )}
-                  </div>
-                )}
-              </div>
-            </div>
-
-            <div className="mt-auto pt-4 border-t border-outline-variant/15 flex flex-col gap-3">
-              {isBurning && totalCandlesLit > 0 ? (
-                <div
-                  className="w-full min-h-[78px] rounded-2xl py-2.5 px-3 flex flex-col items-center justify-center transition-all duration-300 group-hover:border-amber-400/40"
-                  style={{
-                    background: 'radial-gradient(circle at 50% 50%, rgba(251,191,36,0.14) 0%, rgba(250,247,242,0) 70%)',
-                    border: '1px solid rgba(245,158,11,0.25)',
-                    boxShadow: '0 0 16px rgba(245,158,11,0.12), inset 0 0 10px rgba(245,158,11,0.05)',
-                  }}
-                  title="Shared flame of remembrance"
-                >
-                  <CandleAltar totalCandles={totalCandlesLit} expiryTimestamp={candleExpiresAt} isBurning={true} />
-                </div>
-              ) : (
-                <div
-                  className="w-full min-h-[78px] rounded-2xl py-2.5 px-3 flex flex-col items-center justify-center transition-all duration-300 border border-outline-variant/20 bg-[#F5efe6]/35 group-hover:bg-[#F5efe6]/70 group-hover:border-[#d8c2ba]/60"
-                  title="The flame has rested · Click to rekindle"
-                >
-                  <CandleAltar totalCandles={totalCandlesLit} expiryTimestamp={0} isBurning={false} />
-                </div>
-              )}
-            </div>
           </div>
         </Link>
 
-        {/* Owner Visibility Controls (outside the <Link> so taps never navigate on touch screens) */}
-        {isOwner && onToggleVisibility && (
-          <div className="px-6 pb-6 -mt-3 w-full">
-          <div className="pt-3 border-t border-outline-variant/15 w-full">
-            {isBannedEffective ? (
-              <div className="text-center p-2.5 bg-red-50 text-red-700 text-xs font-bold rounded-xl border border-red-200 w-full shadow-xs flex items-center justify-center gap-1.5">
-                <svg className="w-3.5 h-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                  <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
-                  <path d="M7 11V7a5 5 0 0 1 10 0v4" />
-                </svg>
-                <span>Visibility locked due to admin ban</span>
-              </div>
-            ) : (
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  onToggleVisibility();
-                }}
-                disabled={isTogglingVisibility}
-                className={`w-full min-h-[44px] py-2.5 px-3 rounded-xl text-xs font-semibold transition-all shadow-xs flex items-center justify-center gap-2 touch-manipulation ${
-                  isTogglingVisibility
-                    ? 'bg-amber-100 text-amber-900 border border-amber-300 opacity-80 cursor-wait'
-                    : isPublic
-                      ? 'bg-[#F5EFE6] text-[#7C5843] border border-[#E5D7C3] hover:bg-[#EFE5D8] cursor-pointer'
-                      : 'bg-stone-100 text-stone-600 border border-stone-200/80 hover:bg-stone-200/70 cursor-pointer'
-                }`}
+        {/* Card Body */}
+        <div className="p-6 flex flex-col flex-grow">
+          <div className="flex justify-between items-start gap-2.5 mb-4">
+            <Link
+              to={`/memorial/${tokenId}`}
+              className="no-underline flex-1 min-w-0 pr-1 hover:opacity-90 transition-opacity"
+            >
+              <h3 className="font-headline-sm text-headline-sm text-on-surface">
+                {petName || `Memorial #${tokenId}`}
+              </h3>
+              {displayDate && (
+                <p className="font-body-sm text-body-sm text-on-surface-variant mt-1">{displayDate}</p>
+              )}
+              {/* Dynamic species / breed badges (only shown when species or breed is actually set) */}
+              {(cleanSpecies || breed) && (
+                <div className="flex flex-wrap gap-2 mt-2">
+                  {cleanSpecies && (
+                    <span className="px-3 py-1 rounded-full bg-secondary-container text-on-secondary-container font-label-md text-label-md text-[10px] tracking-wider uppercase">
+                      {cleanSpecies.toUpperCase()}
+                    </span>
+                  )}
+                  {breed && (
+                    <span className="px-3 py-1 rounded-full bg-secondary-container text-on-secondary-container font-label-md text-label-md text-[10px] tracking-wider uppercase">
+                      {breed}
+                    </span>
+                  )}
+                </div>
+              )}
+            </Link>
+
+            {/* Compact Owner Visibility Pill (outside <Link>) */}
+            {isOwner && onToggleVisibility ? (
+              isBannedEffective ? (
+                <span
+                  className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 min-h-[34px] rounded-full text-[11px] font-semibold bg-[#f6eee8] text-[#8a5232] border border-[#e2cab8]"
+                  title="Visibility locked due to admin ban"
+                >
+                  <svg className="w-3 h-3 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <rect x="4" y="11" width="16" height="10" rx="2" ry="2" />
+                    <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+                  </svg>
+                  <span>Locked</span>
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onToggleVisibility();
+                  }}
+                  disabled={isTogglingVisibility}
+                  aria-label={
+                    isTogglingVisibility
+                      ? 'Updating memorial visibility'
+                      : isPublic
+                        ? 'Public in gallery — tap to hide'
+                        : 'Hidden from gallery — tap to publish'
+                  }
+                  title={
+                    isTogglingVisibility
+                      ? 'Updating visibility...'
+                      : isPublic
+                        ? 'Public — Click to Hide'
+                        : 'Hidden from Gallery — Click to Publish'
+                  }
+                  className={`shrink-0 inline-flex items-center gap-1 px-2.5 py-1 min-h-[34px] rounded-full text-[11px] font-medium border transition-colors touch-manipulation ${
+                    isTogglingVisibility
+                      ? 'bg-amber-100 text-amber-900 border-amber-300 opacity-80 cursor-wait'
+                      : isPublic
+                        ? 'bg-[#eef4ef] border-[#c8dccb] text-[#3b6344] hover:bg-[#e1ede3] hover:border-[#b5d0b9] cursor-pointer'
+                        : 'bg-[#f6eee8] border-[#e2cab8] text-[#8a5232] hover:bg-[#ede0d6] hover:border-[#d4b59e] cursor-pointer'
+                  }`}
+                >
+                  {isTogglingVisibility ? (
+                    <>
+                      <svg className="animate-spin h-3 w-3 text-current shrink-0" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" aria-hidden="true">
+                        <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
+                        <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z" />
+                      </svg>
+                      <span>Updating...</span>
+                    </>
+                  ) : isPublic ? (
+                    <>
+                      <svg className="w-3 h-3 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                        <circle cx="12" cy="12" r="9" />
+                        <path d="M3.6 9h16.8" />
+                        <path d="M3.6 15h16.8" />
+                        <path d="M11.5 3a17 17 0 0 0 0 18" />
+                        <path d="M12.5 3a17 17 0 0 1 0 18" />
+                      </svg>
+                      <span>Public</span>
+                    </>
+                  ) : (
+                    <>
+                      <svg className="w-3 h-3 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                        <rect x="4" y="11" width="16" height="10" rx="2" ry="2" />
+                        <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+                      </svg>
+                      <span>Private</span>
+                    </>
+                  )}
+                </button>
+              )
+            ) : isPublic === false ? (
+              <span
+                className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium bg-[#f6eee8] text-[#8a5232] border border-[#e2cab8]"
+                title="Private Memorial (Hidden from Public Gallery)"
               >
-                {isTogglingVisibility ? (
-                  <>
-                    <svg className="animate-spin h-3.5 w-3.5 text-current inline" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
-                      <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
-                      <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z"></path>
-                    </svg>
-                    <span>Updating...</span>
-                  </>
-                ) : isPublic ? (
-                  <>
-                    <svg className="w-3.5 h-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                      <circle cx="12" cy="12" r="9" />
-                      <path d="M3.6 9h16.8" />
-                      <path d="M3.6 15h16.8" />
-                      <path d="M11.5 3a17 17 0 0 0 0 18" />
-                      <path d="M12.5 3a17 17 0 0 1 0 18" />
-                    </svg>
-                    <span>Public (Click to Hide)</span>
-                  </>
-                ) : (
-                  <>
-                    <svg className="w-3.5 h-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                      <rect x="4" y="11" width="16" height="10" rx="2" ry="2" />
-                      <path d="M8 11V7a4 4 0 0 1 8 0v4" />
-                    </svg>
-                    <span>Hidden from Gallery (Click to Publish)</span>
-                  </>
-                )}
-              </button>
-            )}
+                <svg className="w-3 h-3 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <rect x="4" y="11" width="16" height="10" rx="2" ry="2" />
+                  <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+                </svg>
+                <span>Private</span>
+              </span>
+            ) : null}
           </div>
+
+          {/* Primary Candle Tribute Box & CTA */}
+          <div className="mt-auto pt-4 border-t border-outline-variant/15 flex flex-col">
+            <div
+              className={`w-full rounded-2xl p-3.5 flex flex-col items-center justify-center transition-all duration-300 ${
+                isBurning && totalCandlesLit > 0
+                  ? 'border border-amber-400/35'
+                  : 'border border-outline-variant/25 bg-[#F5efe6]/55'
+              }`}
+              style={
+                isBurning && totalCandlesLit > 0
+                  ? {
+                      background: 'radial-gradient(circle at 50% 35%, rgba(251,191,36,0.16) 0%, rgba(250,247,242,0.75) 75%)',
+                      boxShadow: '0 0 16px rgba(245,158,11,0.12), inset 0 0 10px rgba(245,158,11,0.05)',
+                    }
+                  : undefined
+              }
+            >
+              <CandleAltar
+                totalCandles={totalCandlesLit}
+                expiryTimestamp={isBurning ? candleExpiresAt : 0}
+                isBurning={isBurning}
+              />
+
+              {isBannedEffective ? (
+                <div className="mt-2.5 w-full text-center py-2 px-3 bg-red-50 text-red-700 text-xs font-semibold rounded-xl border border-red-200">
+                  Candle lighting disabled (banned)
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setShowCandleModal(true);
+                  }}
+                  className="w-full min-h-[44px] mt-2.5 py-2.5 px-4 rounded-xl bg-gradient-to-r from-[#b56b4d] to-[#8a4f36] hover:from-[#a45c3f] hover:to-[#723f2b] text-white font-bold text-xs sm:text-[13px] uppercase tracking-wider shadow-[0_4px_14px_rgba(138,79,54,0.28)] active:scale-[0.98] transition-all flex items-center justify-center gap-2 cursor-pointer touch-manipulation"
+                >
+                  <span className="material-symbols-outlined text-[16px] leading-none" style={{ fontVariationSettings: "'FILL' 1" }}>
+                    local_fire_department
+                  </span>
+                  <span>{isBurning ? 'Keep the Flame Alive' : 'Light a Candle'}</span>
+                </button>
+              )}
+            </div>
           </div>
-        )}
+        </div>
 
         {/* Admin Controls Panel */}
         {isAdmin && hasReports && (
@@ -576,6 +652,16 @@ export default function MemorialCard({
       </div>
 
       {/* Mounted only while open so Gallery cards don't each fire the modal's RPC reads */}
+      {showCandleModal && (
+        <LightCandleModal
+          isOpen={showCandleModal}
+          onClose={() => setShowCandleModal(false)}
+          memorialId={tokenId}
+          petName={petName}
+          onSuccess={handleCandleLit}
+          currentExpiry={candleExpiresAt}
+        />
+      )}
       {showReportModal && (
         <ReportModal
           isOpen={showReportModal}

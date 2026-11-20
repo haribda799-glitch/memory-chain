@@ -1,10 +1,12 @@
-import { useState, useMemo, useEffect } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
-import { useReadContract, useReadContracts, useChainId } from 'wagmi';
+import { useState, useMemo } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { useReadContract } from 'wagmi';
 import { CONTRACT_ABI } from '../config/contract';
-import { getContractAddress } from '../config/chains';
-import { getArweaveUrl } from '../utils/arweave';
+import { ACTIVE_CHAIN, getContractAddress } from '../config/chains';
 import MemorialCard from './MemorialCard';
+import { CardErrorBoundary } from './ErrorBoundary';
+import { useMemorials } from '../utils/useMemorials';
+import { useNow } from '../hooks/useNow';
 
 function SkeletonCard() {
   return (
@@ -22,11 +24,9 @@ function SkeletonCard() {
   );
 }
 
-import { useMemorials } from '../utils/useMemorials';
-import { useNow } from '../hooks/useNow';
-
 export default function Gallery() {
   const navigate = useNavigate();
+  const contractAddress = getContractAddress(ACTIVE_CHAIN.id);
 
   // Single shared clock for every card in the catalog (expired candles go out in real time)
   const now = useNow();
@@ -36,43 +36,24 @@ export default function Gallery() {
   const [selectedCategory, setSelectedCategory] = useState('all');
   const [sortBy, setSortBy] = useState('newest');
   const [visibleCount, setVisibleCount] = useState(12);
-  const [metadataMap, setMetadataMap] = useState({});
 
-  const { memorials: rawMemorials, isLoading, refetch } = useMemorials();
+  const { data: contractOwner } = useReadContract({
+    address: contractAddress,
+    abi: CONTRACT_ABI,
+    functionName: 'owner',
+    chainId: ACTIVE_CHAIN.id,
+  });
 
-  // Background fetch for Arweave JSON metadata for search/filter parsing
-  useEffect(() => {
-    if (!rawMemorials || rawMemorials.length === 0) return;
-    rawMemorials.forEach((m) => {
-      const isVisible = m.isVisible !== undefined ? m.isVisible : (!m.isHidden && !m.isBanned && m.isPublic);
-      if (!isVisible || !m.arweaveUri || metadataMap[m.arweaveUri]) return;
+  const {
+    memorials: rawMemorials,
+    isLoading,
+    isLoadingMore,
+    hasMore,
+    loadMore,
+    refetch,
+  } = useMemorials({ pageSize: 24, publicOnly: true });
 
-      if (m.metadata && typeof m.metadata === 'object') {
-        setMetadataMap((prev) => ({
-          ...prev,
-          [m.arweaveUri]: m.metadata,
-        }));
-        return;
-      }
-
-      fetch(getArweaveUrl(m.arweaveUri))
-        .then((r) => (r.ok ? r.json() : null))
-        .then((data) => {
-          setMetadataMap((prev) => ({
-            ...prev,
-            [m.arweaveUri]: data || {},
-          }));
-        })
-        .catch(() => {
-          setMetadataMap((prev) => ({
-            ...prev,
-            [m.arweaveUri]: {},
-          }));
-        });
-    });
-  }, [rawMemorials, metadataMap]);
-
-  // Aggregate all public and non-hidden memorials with metadata
+  // Aggregate all public and non-hidden memorials with sanitized metadata
   const allMemorials = useMemo(() => {
     if (!rawMemorials) return [];
     const items = [];
@@ -81,8 +62,8 @@ export default function Gallery() {
         const isVisible = m.isVisible !== undefined ? m.isVisible : (!m.isHidden && !m.isBanned && m.isPublic);
         if (!isVisible) return; // Moderation & Privacy filters (is_memorial_visible)
 
-        const meta = metadataMap[m.arweaveUri] || m.metadata || {};
-        const description = meta.description || meta.epitaph || m.description || m.story || '';
+        const meta = m.metadata && typeof m.metadata === 'object' ? m.metadata : {};
+        const description = String(meta.description || meta.epitaph || m.description || m.story || '');
         const attrs = Array.isArray(meta.attributes) ? meta.attributes : [];
         const findAttr = (trait) =>
           attrs.find((a) => String(a?.trait_type || '').trim().toLowerCase() === trait.toLowerCase())?.value;
@@ -97,15 +78,20 @@ export default function Gallery() {
 
         items.push({
           tokenId: m.tokenId || m.id,
-          petName: m.petName,
-          arweaveUri: m.arweaveUri,
+          petName: String(m.petName || ''),
+          arweaveUri: String(m.arweaveUri || ''),
           createdAt: Number(m.createdAt || 0),
           isPublic: m.isPublic,
           isHidden: m.isHidden,
           isBanned: m.isBanned,
           isFlagged: m.isFlagged,
           owner: m.owner,
-          candleCount: 0,
+          metadata: m.metadata,
+          isMetadataLoaded: Boolean(m.isMetadataLoaded),
+          candleExpiresAt: Number(m.candleExpiresAt ?? m.candle_expires_at ?? 0),
+          totalCandlesLit: Number(m.totalCandlesLit ?? m.total_candles_lit ?? 0),
+          candleCount: Number(m.totalCandlesLit ?? m.candleCount ?? 0),
+          reportWeight: Number(m.reportWeight ?? m.report_weight ?? 0),
           species,
           breed,
           category,
@@ -116,7 +102,7 @@ export default function Gallery() {
       console.error('[Gallery] Error building allMemorials:', err);
     }
     return items;
-  }, [rawMemorials, metadataMap]);
+  }, [rawMemorials]);
 
   // Dynamic category pill counts (case-insensitive matching for dog/Dog/Dogs, cat/Cat/Cats, horse/Horse/Horses)
   const categoryCounts = useMemo(() => {
@@ -210,7 +196,7 @@ export default function Gallery() {
         <div className="relative z-10 max-w-container-max mx-auto w-full">
           <div className="flex flex-col justify-center space-y-stack-md py-20 md:max-w-[380px] lg:max-w-[400px] max-md:pt-0 max-md:pb-6 max-md:space-y-4">
             <h1 className="font-display-lg-mobile md:font-display-lg text-display-lg-mobile md:text-display-lg text-on-surface max-md:text-[32px] max-md:leading-[1.12]">
-              Eternal memory for your beloved friend.
+              Eternal memory for your beloved friend
             </h1>
             <p className="font-body-lg text-body-lg text-on-surface-variant max-w-[330px] max-md:max-w-none max-md:text-[16px] max-md:leading-[1.6]">
               Preserved on-chain forever. A sanctuary of peace, ensuring their legacy outlasts time itself.
@@ -397,37 +383,53 @@ export default function Gallery() {
               {/* Grid of Memorial Cards */}
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-gutter">
                 {filteredMemorials.slice(0, visibleCount).map((item) => (
-                  <MemorialCard
-                    key={item.tokenId}
-                    tokenId={item.tokenId}
-                    petName={item.petName}
-                    arweaveUri={item.arweaveUri}
-                    arweaveTxId={item.arweaveUri}
-                    createdAt={item.createdAt}
-                    ownerAddress={item.owner}
-                    isPublic={item.isPublic}
-                    isHidden={item.isHidden}
-                    isBanned={item.isBanned}
-                    isFlagged={item.isFlagged}
-                    species={item.species}
-                    category={item.category}
-                    breed={item.breed}
-                    memorial={item}
-                    now={now}
-                    onUpdate={refetch}
-                  />
+                  <CardErrorBoundary key={item.tokenId}>
+                    <MemorialCard
+                      tokenId={item.tokenId}
+                      petName={item.petName}
+                      arweaveUri={item.arweaveUri}
+                      arweaveTxId={item.arweaveUri}
+                      createdAt={item.createdAt}
+                      isPublic={item.isPublic}
+                      isHidden={item.isHidden}
+                      isBanned={item.isBanned}
+                      isFlagged={item.isFlagged}
+                      species={item.species}
+                      category={item.category}
+                      breed={item.breed}
+                      memorial={item}
+                      candleExpiresAt={item.candleExpiresAt}
+                      totalCandlesLit={item.totalCandlesLit}
+                      reportWeight={item.reportWeight}
+                      contractOwner={contractOwner}
+                      now={now}
+                      onUpdate={refetch}
+                    />
+                  </CardErrorBoundary>
                 ))}
               </div>
 
               {/* Load More Button */}
-              {filteredMemorials.length > visibleCount && (
+              {(filteredMemorials.length > visibleCount || hasMore) && (
                 <div className="text-center pt-12">
                   <button
                     type="button"
-                    onClick={() => setVisibleCount((prev) => prev + 12)}
-                    className="bg-white border border-[#8a4f36] text-[#8a4f36] px-8 py-3.5 rounded-2xl text-xs font-semibold uppercase tracking-wider hover:bg-[#8a4f36] hover:text-white transition-colors duration-200 shadow-sm"
+                    disabled={isLoadingMore}
+                    onClick={() => {
+                      if (filteredMemorials.length > visibleCount) {
+                        setVisibleCount((prev) => prev + 12);
+                      } else if (hasMore && !isLoadingMore) {
+                        setVisibleCount((prev) => prev + 24);
+                        loadMore();
+                      }
+                    }}
+                    className="bg-white border border-[#8a4f36] text-[#8a4f36] px-8 py-3.5 rounded-2xl text-xs font-semibold uppercase tracking-wider hover:bg-[#8a4f36] hover:text-white transition-colors duration-200 shadow-sm disabled:opacity-50 cursor-pointer"
                   >
-                    Show More Memorials ({filteredMemorials.length - visibleCount} remaining)
+                    {isLoadingMore
+                      ? 'Loading Older Memorials...'
+                      : filteredMemorials.length > visibleCount
+                        ? `Show More Memorials (${filteredMemorials.length - visibleCount}${hasMore ? '+' : ''} remaining)`
+                        : 'Load Older Memorials'}
                   </button>
                 </div>
               )}

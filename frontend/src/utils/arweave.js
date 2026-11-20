@@ -38,16 +38,34 @@ export const MAX_TURBO_PHOTO_BYTES = 95_000;    // <= 95 KB target for image pay
 // AND serves all settled Arweave L1 transactions; `arweave.net` is the L1 fallback gateway.
 export const ARWEAVE_GATEWAY = 'https://turbo-gateway.com';
 export const ARWEAVE_L1_GATEWAY = 'https://arweave.net';
+export const ARWEAVE_EXPLORER_BASE_URL = 'https://viewblock.io/arweave/tx';
+export const ARWEAVE_TX_ID_RE = /^[A-Za-z0-9_-]{43}$/;
+export const ALLOWED_IMAGE_MIMES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+  'image/heic',
+  'image/heif',
+  'image/avif',
+  'image/bmp',
+]);
+
+const _env =
+  (typeof import.meta !== 'undefined' && import.meta.env) ||
+  (typeof process !== 'undefined' && process.env) ||
+  {};
+const ALLOW_LEGACY_MOCK =
+  !_env.PROD && String(_env.NODE_ENV || '').toLowerCase() !== 'production';
 
 // ── Optimistic cache (0ms local read right after minting) + Legacy mock support ──
-const MOCK_PREFIX = 'mock_';
 const MOCK_STORAGE_PREFIX = 'mc_mock_ar_';
 const OPTIMISTIC_STORAGE_PREFIX = 'mc_opt_ar_';
 const mockMemoryStore = new Map();       // legacy mockId -> data URL / JSON string
 const optimisticMemoryStore = new Map(); // real Arweave txId -> data URL / JSON string
 
 export function isMockTxId(txId) {
-  return typeof txId === 'string' && txId.startsWith(MOCK_PREFIX);
+  return typeof txId === 'string' && /^mock_[A-Za-z0-9_-]+$/.test(txId);
 }
 
 function jsonToDataUrl(json) {
@@ -67,19 +85,41 @@ const MOCK_PLACEHOLDER_METADATA = JSON.stringify({
   temporaryStorageNotice: TESTNET_TEMPORARY_STORAGE_NOTICE,
 });
 
-/** Extracts the raw 43-char Arweave txId from `ar://...`, `https://arweave.net/...`, or plain ID. */
+/** Extracts the raw 43-char Arweave txId from `ar://...`, trusted gateway URLs, or plain ID. */
 export function extractArweaveTxId(uriOrId) {
-  if (!uriOrId) return '';
-  const clean = String(uriOrId).trim();
-  if (clean.startsWith('data:')) return '';
-  if (clean.startsWith('ar://')) return clean.slice(5).trim();
-  const gatewayMatch = clean.match(/^https?:\/\/(?:[\w-]+\.)?(?:arweave\.net|turbo-gateway\.com|ar-io\.dev)\/([A-Za-z0-9_-]{43})/i);
-  if (gatewayMatch) return gatewayMatch[1];
-  return clean;
+  if (typeof uriOrId !== 'string') return '';
+  const clean = uriOrId.trim();
+  if (!clean) return '';
+  if (/^(?:data|javascript|vbscript):/i.test(clean)) return '';
+
+  if (/^ar:\/\//i.test(clean)) {
+    const id = clean.slice(5).trim();
+    if (ARWEAVE_TX_ID_RE.test(id) || (ALLOW_LEGACY_MOCK && isMockTxId(id))) {
+      return id;
+    }
+    return '';
+  }
+
+  if (/^https?:\/\//i.test(clean)) {
+    const gatewayMatch = clean.match(
+      /^https?:\/\/(?:[\w-]+\.)?(?:arweave\.net|turbo-gateway\.com|ar-io\.dev)\/([A-Za-z0-9_-]{43})(?:[/?#].*)?$/i
+    );
+    return gatewayMatch ? gatewayMatch[1] : '';
+  }
+
+  if (ARWEAVE_TX_ID_RE.test(clean) || (ALLOW_LEGACY_MOCK && isMockTxId(clean))) {
+    return clean;
+  }
+  return '';
+}
+
+export function isValidArweaveTxId(uriOrId) {
+  const id = extractArweaveTxId(uriOrId);
+  return ARWEAVE_TX_ID_RE.test(id);
 }
 
 function getOptimisticCacheEntry(txId) {
-  if (!txId) return '';
+  if (!txId || !ARWEAVE_TX_ID_RE.test(txId)) return '';
   const mem = optimisticMemoryStore.get(txId);
   if (mem) return mem;
   if (typeof window !== 'undefined' && window.localStorage) {
@@ -93,7 +133,7 @@ function getOptimisticCacheEntry(txId) {
 }
 
 function setOptimisticCacheEntry(txId, value) {
-  if (!txId || !value) return;
+  if (!txId || !ARWEAVE_TX_ID_RE.test(txId) || !value) return;
   optimisticMemoryStore.set(txId, value);
   if (typeof window !== 'undefined' && window.localStorage) {
     try {
@@ -117,6 +157,35 @@ function setOptimisticCacheEntry(txId, value) {
   }
 }
 
+export function clearOptimisticArweaveCache() {
+  optimisticMemoryStore.clear();
+  mockMemoryStore.clear();
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    const keysToRemove = [];
+    for (let i = 0; i < window.localStorage.length; i += 1) {
+      const k = window.localStorage.key(i);
+      if (
+        k &&
+        (k.startsWith(OPTIMISTIC_STORAGE_PREFIX) ||
+          k.startsWith(EPITAPH_TX_STORAGE_PREFIX) ||
+          k.startsWith('mc_epitaph_'))
+      ) {
+        keysToRemove.push(k);
+      }
+    }
+    keysToRemove.forEach((k) => {
+      try {
+        window.localStorage.removeItem(k);
+      } catch {
+        // ignore
+      }
+    });
+  } catch {
+    // ignore storage access errors
+  }
+}
+
 function resolveMockUrl(txId) {
   let stored = mockMemoryStore.get(txId);
   if (!stored && typeof window !== 'undefined' && window.localStorage) {
@@ -133,20 +202,20 @@ function resolveMockUrl(txId) {
 }
 
 /**
- * Returns a fetchable URL for an Arweave transaction ID or `ar://` URI.
+ * Returns a strictly validated, fetchable URL for an Arweave transaction ID or `ar://` URI.
+ * - Rejects arbitrary external `http(s)://` and `data:` URIs.
  * - Checks the local optimistic cache first (0ms after minting while gateways index the tx).
- * - Handles legacy `mock_...` IDs for older testnet memorials.
+ * - Handles legacy `mock_...` IDs only outside production.
  * - Otherwise returns the permanent gateway URL (`https://turbo-gateway.com/<txId>`).
  */
 export function getArweaveUrl(txId, { preferGateway = false } = {}) {
-  if (!txId) return '';
-  const clean = String(txId).trim();
-  if (clean.startsWith('data:')) return clean;
+  const normalizedId = extractArweaveTxId(txId);
+  if (!normalizedId) return '';
 
-  const normalizedId = extractArweaveTxId(clean);
-  if (!normalizedId) return clean;
-
-  if (isMockTxId(normalizedId)) return resolveMockUrl(normalizedId);
+  if (ALLOW_LEGACY_MOCK && isMockTxId(normalizedId)) {
+    return resolveMockUrl(normalizedId);
+  }
+  if (!ARWEAVE_TX_ID_RE.test(normalizedId)) return '';
 
   if (!preferGateway) {
     const cached = getOptimisticCacheEntry(normalizedId);
@@ -155,22 +224,223 @@ export function getArweaveUrl(txId, { preferGateway = false } = {}) {
     }
   }
 
-  if (clean.startsWith('http://') || clean.startsWith('https://')) {
-    // Rewrite arweave.net/<txId> to primary gateway so freshly uploaded ANS-104 items resolve at 0s
-    if (/^https?:\/\/arweave\.net\/[A-Za-z0-9_-]{43}$/i.test(clean)) {
-      return `${ARWEAVE_GATEWAY}/${normalizedId}`;
-    }
-    return clean;
-  }
-
   return `${ARWEAVE_GATEWAY}/${normalizedId}`;
 }
 
-/** Returns the direct L1 `https://arweave.net/<txId>` URL for explorer links or secondary fallback. */
+/** Returns the direct L1 `https://arweave.net/<txId>` URL for secondary fallback. */
 export function getArweaveFallbackUrl(txId) {
   const normalizedId = extractArweaveTxId(txId);
-  if (!normalizedId || isMockTxId(normalizedId)) return '';
+  if (!ARWEAVE_TX_ID_RE.test(normalizedId)) return '';
   return `${ARWEAVE_L1_GATEWAY}/${normalizedId}`;
+}
+
+/** Returns a safe ViewBlock Arweave explorer URL for validated 43-char transaction IDs. */
+export function getArweaveExplorerUrl(txId) {
+  const normalizedId = extractArweaveTxId(txId);
+  if (!ARWEAVE_TX_ID_RE.test(normalizedId)) return '';
+  return `${ARWEAVE_EXPLORER_BASE_URL}/${normalizedId}`;
+}
+
+/**
+ * Resolves `metadata.image` strictly to a validated Arweave gateway URL or own optimistic cache.
+ * Blocks non-strings, external URLs, and arbitrary `data:` / `javascript:` payloads.
+ */
+export function resolveSafeArweaveImageUrl(rawImage) {
+  if (typeof rawImage !== 'string') return '';
+  const trimmed = rawImage.trim();
+  if (!trimmed) return '';
+  return getArweaveUrl(trimmed);
+}
+
+/**
+ * Normalizes and validates untrusted Arweave memorial JSON metadata against expected types and bounds.
+ */
+export function sanitizeMemorialMetadata(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+
+  const safeStr = (val, maxLen = 500) => {
+    if (typeof val === 'string') return val.trim().slice(0, maxLen);
+    if (typeof val === 'number' && Number.isFinite(val)) return String(val).trim().slice(0, maxLen);
+    return '';
+  };
+
+  const rawImageCandidate =
+    typeof raw.image === 'string'
+      ? raw.image.trim()
+      : typeof raw.photo_url === 'string'
+        ? raw.photo_url.trim()
+        : typeof raw.photoUrl === 'string'
+          ? raw.photoUrl.trim()
+          : '';
+  const safeImage = resolveSafeArweaveImageUrl(rawImageCandidate) ? rawImageCandidate : '';
+
+  const attributes = Array.isArray(raw.attributes)
+    ? raw.attributes
+        .slice(0, 32)
+        .filter((a) => a && typeof a === 'object' && !Array.isArray(a))
+        .map((a) => {
+          const traitType = safeStr(a.trait_type, 64);
+          if (!traitType) return null;
+          const value = safeStr(a.value, 500);
+          const displayType = safeStr(a.display_type, 32);
+          return displayType
+            ? { trait_type: traitType, value, display_type: displayType }
+            : { trait_type: traitType, value };
+        })
+        .filter(Boolean)
+    : [];
+
+  return {
+    name: safeStr(raw.name, 200),
+    description: safeStr(raw.description, 2000),
+    epitaph: safeStr(raw.epitaph, 2000),
+    bio: safeStr(raw.bio, 2000),
+    message: safeStr(raw.message, 2000),
+    story: safeStr(raw.story, 2000),
+    species: safeStr(raw.species, 64),
+    breed: safeStr(raw.breed, 128),
+    category: safeStr(raw.category, 64),
+    birth_year: safeStr(raw.birth_year, 16),
+    passing_year: safeStr(raw.passing_year, 16),
+    image: safeImage,
+    isTemporaryStoragePlaceholder: Boolean(raw.isTemporaryStoragePlaceholder),
+    attributes,
+  };
+}
+
+/**
+ * Checks leading bytes of an image buffer for SVG / XML / HTML signatures.
+ */
+export function isSvgOrXmlBuffer(buffer) {
+  let bytes = null;
+  if (buffer instanceof Uint8Array) {
+    bytes = buffer;
+  } else if (buffer instanceof ArrayBuffer) {
+    bytes = new Uint8Array(buffer);
+  } else if (ArrayBuffer.isView(buffer)) {
+    bytes = new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+  }
+  if (!bytes || bytes.byteLength === 0) return false;
+  const sample = bytes.subarray(0, Math.min(bytes.byteLength, 512));
+  const head = new TextDecoder('utf-8', { fatal: false })
+    .decode(sample)
+    .replace(/^\uFEFF/, '')
+    .trimStart()
+    .toLowerCase();
+  if (!head.startsWith('<')) return false;
+  return (
+    /^<(?:\?xml|!doctype|svg\b|html\b|script\b|--)/.test(head) ||
+    head.includes('<svg')
+  );
+}
+
+/**
+ * Safely fetches and sanitizes JSON metadata from Arweave with strict Content-Type checks,
+ * timeout, and streaming byte-size abort (`maxBytes` default 64 KB).
+ */
+export async function fetchSafeArweaveJson(
+  txId,
+  { maxBytes = 65_536, timeoutMs = 5000, signal: externalSignal, fetchImpl = fetch } = {}
+) {
+  const url = getArweaveUrl(txId);
+  if (!url) return null;
+
+  if (url.startsWith('data:application/json')) {
+    try {
+      const commaIdx = url.indexOf(',');
+      if (commaIdx === -1) return null;
+      const header = url.slice(0, commaIdx);
+      const encoded = url.slice(commaIdx + 1);
+      const rawText = header.includes(';base64')
+        ? atob(encoded)
+        : decodeURIComponent(encoded);
+      if (utf8Encoder.encode(rawText).byteLength > maxBytes) return null;
+      return sanitizeMemorialMetadata(JSON.parse(rawText));
+    } catch {
+      return null;
+    }
+  }
+
+  if (externalSignal?.aborted) return null;
+
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const onExternalAbort = () => controller?.abort();
+  if (externalSignal && controller) {
+    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+
+  try {
+    const res = await fetchImpl(url, {
+      ...(controller ? { signal: controller.signal } : {}),
+      headers: { Accept: 'application/json, text/plain' },
+    });
+    if (!res || !res.ok) return null;
+
+    const ct = String(res.headers?.get?.('content-type') || '').toLowerCase();
+    if (ct) {
+      if (
+        ct.includes('text/html') ||
+        ct.includes('svg') ||
+        ct.includes('xml') ||
+        ct.includes('javascript')
+      ) {
+        controller?.abort();
+        return null;
+      }
+      if (
+        !ct.includes('application/json') &&
+        !ct.includes('text/plain') &&
+        !ct.includes('application/octet-stream')
+      ) {
+        controller?.abort();
+        return null;
+      }
+    }
+
+    const clRaw = res.headers?.get?.('content-length');
+    if (clRaw !== null && clRaw !== undefined && clRaw !== '') {
+      const cl = Number(clRaw);
+      if (Number.isFinite(cl) && cl > maxBytes) {
+        controller?.abort();
+        return null;
+      }
+    }
+
+    let text = '';
+    if (res.body && typeof res.body.getReader === 'function') {
+      const reader = res.body.getReader();
+      const chunks = [];
+      let totalBytes = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          try { await reader.cancel(); } catch {}
+          controller?.abort();
+          return null;
+        }
+        chunks.push(value);
+      }
+      const combined = concatUint8Arrays(...chunks);
+      text = new TextDecoder('utf-8').decode(combined);
+    } else {
+      text = await res.text();
+      if (utf8Encoder.encode(text).byteLength > maxBytes) return null;
+    }
+
+    const parsed = JSON.parse(text);
+    return sanitizeMemorialMetadata(parsed);
+  } catch {
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (externalSignal && onExternalAbort) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
+  }
 }
 
 // ── Per-memorial epitaph cache ───────────────────────────────
@@ -536,9 +806,30 @@ export async function uploadToArweave(file, extraTags = []) {
     throw new Error('Cannot upload an empty file to Arweave');
   }
 
+  const initialMime = String(file.type || '').toLowerCase();
+  if (
+    initialMime.includes('svg') ||
+    (initialMime && !ALLOWED_IMAGE_MIMES.has(initialMime)) ||
+    /\.svgz?$/i.test(file.name || '')
+  ) {
+    throw new Error('Unsupported image format. SVG and XML files are not allowed.');
+  }
+
   const readyFile = await ensureFileUnderTurboLimit(file, MAX_TURBO_PHOTO_BYTES);
+  const readyMime = String(readyFile.type || '').toLowerCase();
+  if (
+    readyMime.includes('svg') ||
+    (readyMime && !ALLOWED_IMAGE_MIMES.has(readyMime))
+  ) {
+    throw new Error('Unsupported image format. SVG and XML files are not allowed.');
+  }
+
   const imageBuffer = await readyFile.arrayBuffer();
-  const contentType = readyFile.type || 'image/jpeg';
+  if (isSvgOrXmlBuffer(imageBuffer)) {
+    throw new Error('SVG and XML files are not allowed.');
+  }
+
+  const contentType = readyMime && ALLOWED_IMAGE_MIMES.has(readyMime) ? readyMime : 'image/jpeg';
 
   const tags = [
     { name: 'Content-Type', value: contentType },

@@ -1,20 +1,20 @@
 import { useEffect, useState, useMemo, useRef } from 'react';
 import { Link } from 'react-router-dom';
-import { usePrivy, useWallets } from '@privy-io/react-auth';
-import { 
+import {
   useReadContract,
-  useWriteContract, 
-  useEstimateFeesPerGas, 
-  useChainId, 
-  useAccount, 
+  useWriteContract,
+  useEstimateFeesPerGas,
+  useChainId,
   usePublicClient,
-  useSwitchChain 
+  useSwitchChain,
 } from 'wagmi';
 import MemorialCard from './MemorialCard';
+import { CardErrorBoundary } from './ErrorBoundary';
 import { useMemorials } from '../utils/useMemorials';
 import { CONTRACT_ABI } from '../config/contract';
 import { getContractAddress, ACTIVE_CHAIN, ACTIVE_NETWORK_NAME } from '../config/chains';
 import { useNow } from '../hooks/useNow';
+import { useActiveWallet, clearManualDisconnectFlag } from '../hooks/useActiveWallet';
 import { formatTxError } from '../utils/txErrors';
 import {
   isMobileWithoutEthereum,
@@ -30,35 +30,46 @@ function SkeletonCard() {
     <div className="bg-surface rounded-[16px] border border-outline-variant/20 overflow-hidden flex flex-col h-full animate-pulse shadow-sm">
       <div className="relative h-64 bg-stone-200/70" />
       <div className="p-6 space-y-4 flex flex-col flex-grow">
-        <div className="space-y-2">
-          <div className="h-6 bg-stone-200/80 rounded-md w-3/5" />
-          <div className="h-4 bg-stone-200/60 rounded-md w-2/5" />
+        <div className="flex items-start justify-between gap-2.5">
+          <div className="space-y-2 flex-1">
+            <div className="h-6 bg-stone-200/80 rounded-md w-3/4" />
+            <div className="h-4 bg-stone-200/60 rounded-md w-1/2" />
+          </div>
+          <div className="h-8 bg-stone-200/70 rounded-full w-20 shrink-0" />
         </div>
         <div className="flex gap-2 pt-1">
           <div className="h-5 bg-stone-200/60 rounded-full w-20" />
           <div className="h-5 bg-stone-200/60 rounded-full w-16" />
         </div>
-        <div className="mt-auto pt-4 border-t border-stone-100 flex items-center justify-between">
-          <div className="h-4 bg-stone-200/60 rounded w-24" />
-          <div className="h-8 bg-stone-200/80 rounded-xl w-24" />
+        <div className="mt-auto pt-4 border-t border-stone-100">
+          <div className="rounded-2xl p-3.5 border border-stone-200/60 bg-stone-100/50 space-y-3">
+            <div className="h-4 bg-stone-200/70 rounded w-3/4 mx-auto" />
+            <div className="h-11 bg-stone-200/80 rounded-xl w-full" />
+          </div>
         </div>
       </div>
     </div>
   );
 }
 
-function MyMemorialItem({ mem, now, onRefetch, onUpdateMemorial }) {
+function MyMemorialItem({ mem, now, contractOwner, onRefetch, onUpdateMemorial }) {
   const chainId = useChainId();
-  const contractAddress = getContractAddress(chainId);
-  const publicClient = usePublicClient();
-  const { data: feeData } = useEstimateFeesPerGas();
+  const contractAddress = getContractAddress(ACTIVE_CHAIN.id);
+  const publicClient = usePublicClient({ chainId: ACTIVE_CHAIN.id });
+  const { data: feeData } = useEstimateFeesPerGas({ chainId: ACTIVE_CHAIN.id });
 
-  const { address: wagmiAddress, connector, chain, chainId: accountChainId } = useAccount();
   const { switchChainAsync } = useSwitchChain();
-  const { wallets } = useWallets();
-  const { user, ready, authenticated } = usePrivy();
-  const embeddedWallet = wallets.find((w) => w.walletClientType === 'privy');
-  const activeAddress = wagmiAddress || embeddedWallet?.address || user?.wallet?.address || wallets[0]?.address;
+  const {
+    wallets,
+    ready,
+    authenticated,
+    wagmiAddress,
+    connector,
+    chain,
+    accountChainId,
+    embeddedWallet,
+    activeAddress,
+  } = useActiveWallet();
 
   const [isToggling, setIsToggling] = useState(false);
   // Synchronous lock: a fast double tap on a phone must never send two toggle_public transactions
@@ -75,19 +86,21 @@ function MyMemorialItem({ mem, now, onRefetch, onUpdateMemorial }) {
   }, [mem.isPublic, isToggling]);
 
   // Read candle expiry from contract
-  const { data: candleExpiryRaw } = useReadContract({
+  const { data: candleExpiryRaw, refetch: refetchCandleExpiry } = useReadContract({
     address: contractAddress,
     abi: CONTRACT_ABI,
     functionName: 'candle_expires_at',
     args: [BigInt(mem.tokenId)],
+    chainId: ACTIVE_CHAIN.id,
   });
 
   // Read total candles lit from contract
-  const { data: totalCandlesRaw } = useReadContract({
+  const { data: totalCandlesRaw, refetch: refetchTotalCandles } = useReadContract({
     address: contractAddress,
     abi: CONTRACT_ABI,
     functionName: 'total_candles_lit',
     args: [BigInt(mem.tokenId)],
+    chainId: ACTIVE_CHAIN.id,
   });
 
   const candleExpiresAt = Number(candleExpiryRaw ?? mem?.candle_expires_at ?? mem?.candleExpiresAt ?? 0);
@@ -209,7 +222,6 @@ function MyMemorialItem({ mem, now, onRefetch, onUpdateMemorial }) {
       arweaveUri={mem.arweaveUri}
       arweaveTxId={mem.arweaveTxId}
       createdAt={mem.createdAt}
-      ownerAddress={mem.owner}
       isPublic={Boolean(localIsPublic)}
       isHidden={mem.isHidden}
       isBanned={mem.isBanned}
@@ -221,7 +233,13 @@ function MyMemorialItem({ mem, now, onRefetch, onUpdateMemorial }) {
       category={mem.category}
       breed={mem.breed}
       memorial={mem}
+      contractOwner={contractOwner}
+      reportWeight={mem.reportWeight}
       onUpdate={onRefetch}
+      refetchCandles={() => {
+        refetchCandleExpiry();
+        refetchTotalCandles();
+      }}
       candleExpiresAt={candleExpiresAt}
       totalCandlesLit={totalCandlesLit}
       now={now}
@@ -230,24 +248,43 @@ function MyMemorialItem({ mem, now, onRefetch, onUpdateMemorial }) {
 }
 
 export default function MyMemorials() {
-  const { ready, authenticated, user, login, connectWallet } = usePrivy();
-  const { wallets } = useWallets();
-  const { 
-    address: wagmiAddress, 
-    isConnected: isWagmiConnected, 
-    isConnecting, 
-    isReconnecting 
-  } = useAccount();
+  const {
+    ready,
+    authenticated,
+    login,
+    connectWallet,
+    activeAddress: address,
+    isWagmiConnected,
+    isConnecting,
+    isReconnecting,
+  } = useActiveWallet();
 
-  const embeddedWallet = wallets.find((w) => w.walletClientType === 'privy');
-  const externalWallet = wallets.find((w) => w.walletClientType !== 'privy');
-  const address = wagmiAddress || externalWallet?.address || embeddedWallet?.address || user?.wallet?.address || wallets[0]?.address;
+  const contractAddress = getContractAddress(ACTIVE_CHAIN.id);
+  const { data: contractOwner } = useReadContract({
+    address: contractAddress,
+    abi: CONTRACT_ABI,
+    functionName: 'owner',
+    chainId: ACTIVE_CHAIN.id,
+  });
 
   // Track if auth/wallet is initializing or reconnecting
   const isAuthLoading = (!ready && !address) || isConnecting || isReconnecting;
   const isConnected = Boolean(address) || ((authenticated || isWagmiConnected) && Boolean(address));
 
-  const { memorials: allMemorials, isLoading, refetch, updateMemorial } = useMemorials();
+  const {
+    memorials: allMemorials,
+    isLoading,
+    isLoadingMore,
+    hasMore,
+    loadMore,
+    refetch,
+    updateMemorial,
+  } = useMemorials({
+    pageSize: 48,
+    publicOnly: false,
+    ownerAddress: address,
+    enabled: Boolean(address),
+  });
 
   // Single shared clock for every card in the list (expired candles go out in real time).
   // Must stay above the early returns below to keep hook order stable.
@@ -300,7 +337,10 @@ export default function MyMemorials() {
           <div className="flex flex-col items-center gap-3">
             <button
               type="button"
-              onClick={() => login({ loginMethods: ['email'] })}
+              onClick={() => {
+                clearManualDisconnectFlag();
+                login({ loginMethods: ['email'] });
+              }}
               className="w-full inline-flex items-center justify-center gap-2 bg-[#8a4f36] hover:bg-[#723f2b] text-white px-7 py-3.5 rounded-2xl text-xs font-bold uppercase tracking-wider transition-all transform hover:scale-[1.01] active:scale-[0.99] shadow-md cursor-pointer"
             >
               <span className="material-symbols-outlined text-base">mail</span>
@@ -320,7 +360,10 @@ export default function MyMemorials() {
 
             <button
               type="button"
-              onClick={() => connectWallet()}
+              onClick={() => {
+                clearManualDisconnectFlag();
+                connectWallet();
+              }}
               className="w-full inline-flex items-center justify-center gap-2 px-6 py-3 rounded-2xl text-xs font-semibold uppercase tracking-wider text-[#53433e] bg-white hover:bg-[#f5efe6] border border-[#d8c2ba] transition-colors cursor-pointer"
             >
               <span className="material-symbols-outlined text-base">account_balance_wallet</span>
@@ -350,12 +393,24 @@ export default function MyMemorials() {
           </div>
           <h2 className="text-2xl text-[#1b1c1a]" style={{ fontFamily: "'Libre Caslon Text', serif" }}>No Memorials Yet</h2>
           <p className="text-sm text-[#53433e]">You haven't created any memorials. Honor a beloved companion today.</p>
-          <Link
-            to="/create"
-            className="inline-flex items-center gap-2 bg-[#8a4f36] text-white px-6 py-3 rounded-2xl text-xs font-semibold uppercase tracking-wider hover:opacity-85 transition-opacity"
-          >
-            Create Memorial
-          </Link>
+          <div className="flex flex-col items-center gap-3">
+            <Link
+              to="/create"
+              className="inline-flex items-center gap-2 bg-[#8a4f36] text-white px-6 py-3 rounded-2xl text-xs font-semibold uppercase tracking-wider hover:opacity-85 transition-opacity"
+            >
+              Create Memorial
+            </Link>
+            {hasMore && (
+              <button
+                type="button"
+                disabled={isLoadingMore}
+                onClick={loadMore}
+                className="text-xs font-semibold text-[#8a4f36] hover:underline disabled:opacity-50 cursor-pointer"
+              >
+                {isLoadingMore ? 'Searching older memorials...' : 'Load Older Memorials'}
+              </button>
+            )}
+          </div>
         </div>
       </div>
     );
@@ -367,15 +422,29 @@ export default function MyMemorials() {
         <h1 className="text-3xl text-[#1b1c1a] mb-8" style={{ fontFamily: "'Libre Caslon Text', serif" }}>My Memorials</h1>
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
           {userMemorials.map((mem) => (
-            <MyMemorialItem
-              key={mem.tokenId}
-              mem={mem}
-              now={now}
-              onRefetch={refetch}
-              onUpdateMemorial={updateMemorial}
-            />
+            <CardErrorBoundary key={mem.tokenId}>
+              <MyMemorialItem
+                mem={mem}
+                now={now}
+                contractOwner={contractOwner}
+                onRefetch={refetch}
+                onUpdateMemorial={updateMemorial}
+              />
+            </CardErrorBoundary>
           ))}
         </div>
+        {hasMore && (
+          <div className="text-center pt-10">
+            <button
+              type="button"
+              disabled={isLoadingMore}
+              onClick={loadMore}
+              className="bg-white border border-[#8a4f36] text-[#8a4f36] px-8 py-3 rounded-2xl text-xs font-semibold uppercase tracking-wider hover:bg-[#8a4f36] hover:text-white transition-colors duration-200 shadow-sm disabled:opacity-50 cursor-pointer"
+            >
+              {isLoadingMore ? 'Loading Older Memorials...' : 'Load Older Memorials'}
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );

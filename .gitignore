@@ -40,3 +40,10 @@ Thumbs.db
 
 # Logs
 logs
+
+# Local security reports & key files
+docs/SECURITY_AUDIT.md
+*.jwk
+*wallet*.json
+*.pem
+*.key

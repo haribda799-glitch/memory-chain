@@ -1,8 +1,8 @@
 import { useState, useEffect, useRef } from 'react';
-import { useWriteContract, useWaitForTransactionReceipt, useChainId, useAccount, useReadContract, useSwitchChain, useEstimateFeesPerGas } from 'wagmi';
-import { usePrivy, useWallets } from '@privy-io/react-auth';
+import { useWriteContract, useWaitForTransactionReceipt, useChainId, useReadContract, useSwitchChain, useEstimateFeesPerGas } from 'wagmi';
 import { CONTRACT_ABI } from '../config/contract';
 import { getContractAddress, ACTIVE_CHAIN, ACTIVE_NETWORK_NAME } from '../config/chains';
+import { useActiveWallet, clearManualDisconnectFlag } from '../hooks/useActiveWallet';
 import { formatTxError } from '../utils/txErrors';
 import {
   getActiveWalletChainId,
@@ -33,15 +33,18 @@ export default function ReportModal({
   onSuccess,
 }) {
   const chainId = useChainId();
-  const contractAddress = getContractAddress(chainId);
-  const { address: wagmiAddress, chain, chainId: accountChainId, connector } = useAccount();
+  const contractAddress = getContractAddress(ACTIVE_CHAIN.id);
   const { switchChainAsync } = useSwitchChain();
-  const { wallets } = useWallets();
-  const { user, login, connectWallet } = usePrivy();
-  const embeddedWallet = wallets.find((w) => w.walletClientType === 'privy');
-  // Single source of truth for the reporter address: prefer the wagmi account (the one that signs the tx),
-  // fall back to Privy only when wagmi has none. Used for every read and for the localStorage key.
-  const activeAddress = wagmiAddress || embeddedWallet?.address || user?.wallet?.address || wallets[0]?.address;
+  const {
+    wallets,
+    login,
+    connectWallet,
+    chain,
+    accountChainId,
+    connector,
+    embeddedWallet,
+    activeAddress,
+  } = useActiveWallet();
 
   const [selectedReason, setSelectedReason] = useState(REPORT_REASONS[0]);
   const [error, setError] = useState('');
@@ -58,6 +61,7 @@ export default function ReportModal({
     abi: CONTRACT_ABI,
     functionName: 'has_created_memorial',
     args: [activeAddress],
+    chainId: ACTIVE_CHAIN.id,
     query: { enabled: !!activeAddress },
   });
 
@@ -67,6 +71,7 @@ export default function ReportModal({
     abi: CONTRACT_ABI,
     functionName: 'report_epoch',
     args: [BigInt(memorialId || 0)],
+    chainId: ACTIVE_CHAIN.id,
     query: { enabled: !!memorialId && propEpoch === undefined },
   });
 
@@ -76,6 +81,7 @@ export default function ReportModal({
     abi: CONTRACT_ABI,
     functionName: 'report_weight',
     args: [BigInt(memorialId || 0)],
+    chainId: ACTIVE_CHAIN.id,
     query: { enabled: !!memorialId && propReportWeight === undefined },
   });
 
@@ -88,6 +94,7 @@ export default function ReportModal({
     abi: CONTRACT_ABI,
     functionName: 'has_reported',
     args: [BigInt(memorialId || 0), activeAddress],
+    chainId: ACTIVE_CHAIN.id,
     query: { enabled: !!activeAddress && !!memorialId },
   });
 
@@ -98,6 +105,7 @@ export default function ReportModal({
     abi: CONTRACT_ABI,
     functionName: 'memorials',
     args: [BigInt(memorialId || 0)],
+    chainId: ACTIVE_CHAIN.id,
     query: { enabled: !!memorialId },
   });
 
@@ -289,13 +297,16 @@ export default function ReportModal({
       if (currentWalletChainId !== null && currentWalletChainId !== ACTIVE_CHAIN.id) {
         try {
           if (activeWallet?.walletClientType === 'privy' || !connector) {
-            if (activeWallet?.switchChain) {
-              await activeWallet.switchChain(ACTIVE_CHAIN.id);
+            if (!activeWallet?.switchChain) {
+              throw new Error(`Please switch your wallet network to ${ACTIVE_NETWORK_NAME}.`);
             }
+            await activeWallet.switchChain(ACTIVE_CHAIN.id);
           } else if (switchChainAsync && connector) {
             await switchChainAsync({ chainId: ACTIVE_CHAIN.id });
           } else if (activeWallet?.switchChain) {
             await activeWallet.switchChain(ACTIVE_CHAIN.id);
+          } else {
+            throw new Error(`Please switch your wallet network to ${ACTIVE_NETWORK_NAME}.`);
           }
         } catch (switchErr) {
           console.error('[Report] Switch chain error:', switchErr);
@@ -499,7 +510,10 @@ export default function ReportModal({
             <div className="space-y-2.5">
               <button
                 type="button"
-                onClick={() => login({ loginMethods: ['email'] })}
+                onClick={() => {
+                  clearManualDisconnectFlag();
+                  login({ loginMethods: ['email'] });
+                }}
                 className="w-full py-3.5 rounded-xl font-bold transition-all uppercase tracking-wider text-xs cursor-pointer bg-[#B56B53] hover:bg-[#9E5943] text-white hover:shadow-md flex items-center justify-center gap-2"
               >
                 <span className="material-symbols-outlined text-base">mail</span>
@@ -510,7 +524,10 @@ export default function ReportModal({
               </p>
               <button
                 type="button"
-                onClick={() => connectWallet()}
+                onClick={() => {
+                  clearManualDisconnectFlag();
+                  connectWallet();
+                }}
                 className="w-full py-2.5 rounded-xl font-semibold transition-all uppercase tracking-wider text-xs cursor-pointer bg-white hover:bg-[#f5efe6] text-[#53433e] border border-[#d8c2ba] flex items-center justify-center gap-2"
               >
                 <span className="material-symbols-outlined text-base">account_balance_wallet</span>

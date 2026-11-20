@@ -72,7 +72,7 @@ export function closeStuckPrivyModalIfConnected(hasConnectedAddress) {
   const dialogTitle = document.getElementById('privy-dialog-title');
   if (!dialogTitle) return;
   const titleText = (dialogTitle.textContent || '').trim();
-  if (/waiting for|sign to verify|connecting|switch/i.test(titleText)) {
+  if (/waiting for|sign to verify|connecting/i.test(titleText)) {
     const closeBtn = document.querySelector('button[aria-label="close modal"]');
     if (closeBtn) {
       closeBtn.click();

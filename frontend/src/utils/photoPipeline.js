@@ -25,6 +25,8 @@
 //    (up to 10 entries). Re-selecting the same photo in the same session returns the cached result
 //    without ever touching the Android file descriptor again.
 
+import { ALLOWED_IMAGE_MIMES, isSvgOrXmlBuffer } from './arweave.js';
+
 export const PHOTO_WAKEUP_DELAY_MS = 350;      // Step 2: let mobile GPU/Canvas wake up after bytes are in RAM
 export const DECODE_RETRY_DELAY_MS = 400;      // Pause before the single Image() decode retry
 export const PREVIEW_MAX_DIMENSION = 800;      // Max 800px longest side for preview & upload
@@ -81,8 +83,10 @@ export function revokeAllTrackedObjectUrls() {
 /** Fallback MIME guess from `file.type` / filename extension when magic bytes are inconclusive. */
 export function guessImageMime(file) {
   const type = String(file?.type || '').toLowerCase();
-  if (type.startsWith('image/')) return type;
   const name = String(file?.name || '').toLowerCase();
+  if (type.includes('svg') || /\.svgz?$/i.test(name)) return '';
+  if (ALLOWED_IMAGE_MIMES.has(type)) return type;
+  if (type.startsWith('image/')) return '';
   if (name.endsWith('.png')) return 'image/png';
   if (name.endsWith('.webp')) return 'image/webp';
   if (name.endsWith('.gif')) return 'image/gif';
@@ -101,7 +105,7 @@ export function guessImageMime(file) {
  *   - `47 49 46 38` (`GIF8`) -> `'image/gif'`
  *   - `42 4D` (`BM`) -> `'image/bmp'`
  *   - ISO BMFF `ftyp` box (`avif`/`avis` -> `'image/avif'`, `heic`/`heix` -> `'image/heic'`, `mif1`/`heif` -> `'image/heif'`)
- * Falls back to `guessImageMime(fallbackFile)` when the header does not match a known signature.
+ * Rejects SVG/XML payloads and restricts fallback MIME types to ALLOWED_IMAGE_MIMES.
  */
 export function detectImageMimeFromBytes(buffer, fallbackFile = null) {
   let bytes = null;
@@ -111,6 +115,10 @@ export function detectImageMimeFromBytes(buffer, fallbackFile = null) {
     bytes = new Uint8Array(buffer);
   } else if (ArrayBuffer.isView(buffer)) {
     bytes = new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+  }
+
+  if (bytes && isSvgOrXmlBuffer(bytes)) {
+    return '';
   }
 
   if (bytes && bytes.length >= 2) {
@@ -177,10 +185,12 @@ export function detectImageMimeFromBytes(buffer, fallbackFile = null) {
     }
   }
 
-  if (typeof fallbackFile === 'string' && fallbackFile.startsWith('image/')) {
-    return fallbackFile.toLowerCase();
+  if (typeof fallbackFile === 'string') {
+    const lower = fallbackFile.toLowerCase();
+    return ALLOWED_IMAGE_MIMES.has(lower) ? lower : '';
   }
-  return guessImageMime(fallbackFile);
+  const guessed = guessImageMime(fallbackFile);
+  return ALLOWED_IMAGE_MIMES.has(guessed) ? guessed : '';
 }
 
 /* ── Session Photo Cache (LRU, max 10 entries keyed by `${file.name}::${file.size}::${file.lastModified}`) ── */
@@ -700,10 +710,29 @@ async function captureFileBytesAtZeroMs(file) {
     throw new Error('The selected photo is empty');
   }
 
+  if (arrayBuffer && isSvgOrXmlBuffer(arrayBuffer)) {
+    throw new Error('SVG and XML files are not allowed. Please select a JPG, PNG, WebP, GIF, or HEIC photo.');
+  }
+
   // Detect true MIME type from the first bytes of the buffer (magic bytes)
   const detectedMime = arrayBuffer
     ? detectImageMimeFromBytes(arrayBuffer, file)
     : fallbackMime;
+
+  if (!detectedMime || !ALLOWED_IMAGE_MIMES.has(detectedMime)) {
+    throw new Error('Unsupported image format. Please select a JPG, PNG, WebP, GIF, or HEIC photo.');
+  }
+
+  if (!arrayBuffer && rawDataUrl) {
+    try {
+      const abFromDataUrl = dataUrlToArrayBuffer(rawDataUrl);
+      if (isSvgOrXmlBuffer(abFromDataUrl)) {
+        throw new Error('SVG and XML files are not allowed. Please select a JPG, PNG, WebP, GIF, or HEIC photo.');
+      }
+    } catch (e) {
+      if (/not allowed/i.test(e?.message || '')) throw e;
+    }
+  }
 
   const memoryBlob = arrayBuffer
     ? new Blob([arrayBuffer], { type: detectedMime })
@@ -770,6 +799,12 @@ export async function preparePhotoSequentially(file, {
 
   if (!file || file.size === 0) {
     throw new Error('The selected photo is empty');
+  }
+  if (
+    String(file.type || '').toLowerCase().includes('svg') ||
+    /\.svgz?$/i.test(String(file.name || ''))
+  ) {
+    throw new Error('SVG files are not allowed. Please select a JPG, PNG, WebP, GIF, or HEIC photo.');
   }
 
   // Step 0 (0ms): Check sessionPhotoCache first — never re-read an already-processed Android content:// URI

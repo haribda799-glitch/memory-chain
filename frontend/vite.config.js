@@ -20,8 +20,20 @@ function arweavePermawebChunkLimitPlugin() {
     generateBundle(_options, bundle) {
       // Pass 1: sanitize any residual __VITE_PRELOAD__ placeholder across all chunks
       for (const item of Object.values(bundle)) {
-        if (item.type === 'chunk' && typeof item.code === 'string' && item.code.includes('__VITE_PRELOAD__')) {
-          item.code = item.code.replace(/\b__VITE_PRELOAD__\b/g, 'void 0');
+        if (item.type === 'chunk' && typeof item.code === 'string') {
+          if (item.code.includes('__VITE_PRELOAD__')) {
+            item.code = item.code.replace(/\b__VITE_PRELOAD__\b/g, 'void 0');
+          }
+          if (Buffer.byteLength(item.code, 'utf8') <= MAX_PERMAWEB_FREE_BYTES) {
+            if (/\bimport\s*\(/.test(item.code) || item.code.includes('import.meta.url')) {
+              const rewritten = item.code
+                .replace(/\bimport\.meta\.url\b/g, '(globalThis.__MC_BASE_URL__||import.meta.url)')
+                .replace(/\bimport\s*\(/g, 'globalThis.__mc_dyn_import__(');
+              if (Buffer.byteLength(rewritten, 'utf8') <= MAX_PERMAWEB_FREE_BYTES) {
+                item.code = rewritten;
+              }
+            }
+          }
         }
       }
 
@@ -120,11 +132,12 @@ function arweavePermawebChunkLimitPlugin() {
 
         const uniqueImportedVars = [...new Set(importedVars)];
         const fnParamNames = [...uniqueImportedVars, '__mc_import_meta__', '__mc_dyn_import__'];
-        const fnArgExprs = [...uniqueImportedVars, 'import.meta', '__mc_dyn_import__'];
+        const fnArgExprs = [...uniqueImportedVars, '__mc_import_meta__', '__mc_dyn_import__'];
 
         const runtimeHelpers = [
-          'const __base=import.meta.url;',
-          'const __mc_dyn_import__=(u)=>import(typeof u==="string"&&(u.startsWith("./")||u.startsWith("../"))?new URL(u,__base).href:u);',
+          'const __base=globalThis.__MC_BASE_URL__||import.meta.url;',
+          'const __mc_import_meta__={url:__base};',
+          'const __mc_dyn_import__=(u)=>globalThis.__mc_dyn_import__?globalThis.__mc_dyn_import__(u):import(typeof u==="string"&&(u.startsWith("./")||u.startsWith("../"))?new URL(u,__base).href:u);',
         ];
 
         if (exportsList.length > 0) {
@@ -151,6 +164,219 @@ function arweavePermawebChunkLimitPlugin() {
             ...runtimeHelpers,
             `new Function(${fnParamNames.map((n) => JSON.stringify(n)).join(',')},${partVars.join('+')})(${fnArgExprs.join(',')});`,
           ].join('\n');
+        }
+      }
+
+      // Pass 3: Replace static <script type="module" src="./index-....js"> and
+      // <link rel="stylesheet" href="./index-....css"> in dist/index.html with the
+      // HyperBEAM Envelope Unwrapper / ImportMap Bootstrapper inline script.
+      const htmlAsset = bundle['index.html'];
+      if (htmlAsset && typeof htmlAsset.source === 'string') {
+        const scriptRe = /<script\b[^>]*\btype=["']module["'][^>]*\bsrc=["'](\.\/[^"']+\.js)["'][^>]*>\s*<\/script>/i;
+        const cssRe = /<link\b[^>]*\brel=["']stylesheet["'][^>]*\bhref=["'](\.\/[^"']+\.css)["'][^>]*>/i;
+
+        const scriptMatch = htmlAsset.source.match(scriptRe);
+        const cssMatch = htmlAsset.source.match(cssRe);
+
+        if (scriptMatch) {
+          const entryJs = scriptMatch[1];
+          const entryCss = cssMatch ? cssMatch[1] : '';
+
+          const bootstrapScript = `<script>
+(function(){
+  const ENTRY_JS = ${JSON.stringify(entryJs)};
+  const ENTRY_CSS = ${JSON.stringify(entryCss)};
+  const p = location.pathname;
+  const basePath = (p.endsWith("/") || p.endsWith(".html")) ? p.replace(/[^/]*$/, "") : p + "/";
+  const baseUrl = location.origin + basePath;
+  globalThis.global = globalThis;
+  globalThis.__MC_BASE_URL__ = baseUrl;
+  globalThis.__mc_dyn_import__ = (u) =>
+    import(
+      typeof u === "string" && (u.startsWith("./") || u.startsWith("../"))
+        ? new URL(u, baseUrl).href
+        : u
+    );
+
+  function unwrapEnvelope(text, ct) {
+    const trimmed = text.trimStart();
+    if ((ct && ct.includes("application/json")) || trimmed.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (
+          parsed &&
+          typeof parsed === "object" &&
+          typeof parsed.body === "string" &&
+          (parsed.commitments || parsed["raw-id"] || parsed["content-type"])
+        ) {
+          return { body: parsed.body, isEnvelope: true };
+        }
+      } catch {}
+    }
+    return { body: text, isEnvelope: false };
+  }
+
+  async function fetchAssetRaw(url) {
+    const fullUrl = new URL(url, baseUrl).href;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const response = await fetch(fullUrl);
+        if (!response.ok) throw new Error("HTTP " + response.status);
+        const ct = response.headers.get("content-type") || "";
+        const text = await response.text();
+        return unwrapEnvelope(text, ct);
+      } catch (err) {
+        if (attempt === 2) throw err;
+        await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
+      }
+    }
+  }
+
+  async function fetchAssetText(url) {
+    const res = await fetchAssetRaw(url);
+    return res.body;
+  }
+
+  const domReady =
+    document.readyState === "loading"
+      ? new Promise((r) => addEventListener("DOMContentLoaded", r, { once: true }))
+      : Promise.resolve();
+
+  (async () => {
+    try {
+      const cssPromise = ENTRY_CSS
+        ? fetchAssetText(ENTRY_CSS)
+            .then((css) => {
+              const style = document.createElement("style");
+              style.textContent = css;
+              document.head.appendChild(style);
+            })
+            .catch((e) => console.error("[MC Loader] CSS error:", e))
+        : Promise.resolve();
+
+      const blobMap = new Map();
+      const STATIC_IMPORT_RE = /((?:from|import)\\s*)(["'])(\\.\\/[^"']+\\.js)\\2/g;
+      let subgraphLock = Promise.resolve();
+
+      function toRelSpec(u) {
+        if (typeof u !== "string") return null;
+        if (u.startsWith("./")) return u;
+        if (u.startsWith(baseUrl)) return "./" + u.slice(baseUrl.length);
+        return null;
+      }
+
+      async function loadSubgraphAsBlobs(entrySpecs) {
+        // Step 1: BFS download of module texts without deadlock
+        const codeMap = new Map();
+        const depsMap = new Map();
+        const seen = new Set();
+        let frontier = [];
+
+        for (const spec of entrySpecs) {
+          if (!blobMap.has(spec) && !seen.has(spec)) {
+            seen.add(spec);
+            frontier.push(spec);
+          }
+        }
+
+        while (frontier.length > 0) {
+          await Promise.all(
+            frontier.map(async (spec) => {
+              const text = await fetchAssetText(spec);
+              codeMap.set(spec, text);
+            })
+          );
+
+          const next = [];
+          for (const spec of frontier) {
+            if (/-p\\d+\\.js$/.test(spec)) {
+              depsMap.set(spec, []);
+              continue;
+            }
+            const rawCode = codeMap.get(spec) || "";
+            const fileDeps = [];
+            for (const m of rawCode.matchAll(STATIC_IMPORT_RE)) {
+              const dep = m[3];
+              fileDeps.push(dep);
+              if (!blobMap.has(dep) && !seen.has(dep)) {
+                seen.add(dep);
+                next.push(dep);
+              }
+            }
+            depsMap.set(spec, fileDeps);
+          }
+          frontier = next;
+        }
+
+        // Step 2: Topological bottom-up Blob creation (leaves -> root)
+        const visiting = new Set();
+        function buildBlob(relSpec) {
+          if (blobMap.has(relSpec)) return blobMap.get(relSpec);
+          if (visiting.has(relSpec) || !codeMap.has(relSpec)) return null;
+          visiting.add(relSpec);
+
+          const deps = depsMap.get(relSpec) || [];
+          for (const dep of deps) {
+            buildBlob(dep);
+          }
+
+          let rewrittenCode = codeMap.get(relSpec);
+          if (!/-p\\d+\\.js$/.test(relSpec)) {
+            rewrittenCode = rewrittenCode.replace(
+              STATIC_IMPORT_RE,
+              (full, kw, q, spec) => {
+                const depBlobUrl = blobMap.get(spec);
+                return depBlobUrl ? kw + q + depBlobUrl + q : full;
+              }
+            );
+          }
+
+          const blobUrl = URL.createObjectURL(
+            new Blob([rewrittenCode], { type: "application/javascript" })
+          );
+          blobMap.set(relSpec, blobUrl);
+          blobMap.set(new URL(relSpec, baseUrl).href, blobUrl);
+          visiting.delete(relSpec);
+          return blobUrl;
+        }
+
+        for (const [relSpec] of codeMap) {
+          buildBlob(relSpec);
+        }
+
+        return blobMap.get(entrySpecs[0]);
+      }
+
+      globalThis.__mc_dyn_import__ = async (u) => {
+        const rel = toRelSpec(u);
+        if (rel) {
+          if (!blobMap.has(rel)) {
+            subgraphLock = subgraphLock.then(() => loadSubgraphAsBlobs([rel]));
+            await subgraphLock;
+          }
+          return import(blobMap.get(rel));
+        }
+        return import(u);
+      };
+
+      const [entryBlobUrl] = await Promise.all([
+        loadSubgraphAsBlobs([ENTRY_JS]),
+        cssPromise,
+        domReady,
+      ]);
+
+      await import(entryBlobUrl);
+    } catch (err) {
+      console.error("[MC Bootstrap Fatal]", err);
+    }
+  })();
+})();
+</script>`;
+
+          let html = htmlAsset.source;
+          if (cssMatch) html = html.replace(cssRe, '');
+          html = html.replace(scriptRe, () => bootstrapScript);
+          htmlAsset.source = html;
         }
       }
     },

@@ -20,6 +20,7 @@ import {
   TURBO_UPLOAD_URL,
   TURBO_FREE_MAX_BYTES,
   MAX_TURBO_PHOTO_BYTES,
+  ARWEAVE_TX_ID_RE,
 } from '../src/utils/arweave.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -52,16 +53,26 @@ const MIME_BY_EXT = {
 
 function getMimeType(filePath) {
   const ext = path.extname(filePath).toLowerCase();
+  if (!ext && filePath.replace(/\\/g, '/').split('/').includes('.well-known')) {
+    return 'text/plain; charset=utf-8';
+  }
   return MIME_BY_EXT[ext] || 'application/octet-stream';
 }
 
-function walkFiles(dir, baseDir = dir) {
+function walkFiles(dir, baseDir = dir, realBaseDir = fs.realpathSync(dir)) {
   const entries = fs.readdirSync(dir, { withFileTypes: true });
   const results = [];
   for (const entry of entries) {
     const fullPath = path.join(dir, entry.name);
+    if (entry.isSymbolicLink()) {
+      throw new Error(`Security error: symbolic link "${fullPath}" is not permitted inside dist/.`);
+    }
+    const realTarget = fs.realpathSync(fullPath);
+    if (realTarget !== realBaseDir && !realTarget.startsWith(realBaseDir + path.sep)) {
+      throw new Error(`Security error: path "${fullPath}" resolves outside dist/ (${realTarget}).`);
+    }
     if (entry.isDirectory()) {
-      results.push(...walkFiles(fullPath, baseDir));
+      results.push(...walkFiles(fullPath, baseDir, realBaseDir));
     } else if (entry.isFile()) {
       const relPath = path.relative(baseDir, fullPath).split(path.sep).join('/');
       results.push({ fullPath, relPath });
@@ -73,7 +84,15 @@ function walkFiles(dir, baseDir = dir) {
 function loadCache() {
   if (!fs.existsSync(CACHE_FILE)) return {};
   try {
-    return JSON.parse(fs.readFileSync(CACHE_FILE, 'utf8'));
+    const raw = JSON.parse(fs.readFileSync(CACHE_FILE, 'utf8'));
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+    const validCache = {};
+    for (const [k, v] of Object.entries(raw)) {
+      if (typeof v === 'string' && ARWEAVE_TX_ID_RE.test(v)) {
+        validCache[k] = v;
+      }
+    }
+    return validCache;
   } catch {
     return {};
   }
@@ -95,6 +114,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function uploadDataItemWithRetry(payloadBytes, tags, label) {
   const { id, binary } = await createAndSignAns104DataItem(payloadBytes, tags);
+
+  if (!ARWEAVE_TX_ID_RE.test(id)) {
+    throw new Error(`Invalid computed DataItem TX ID for "${label}": ${id}`);
+  }
 
   if (binary.byteLength > TURBO_FREE_MAX_BYTES) {
     throw new Error(
@@ -119,7 +142,16 @@ async function uploadDataItemWithRetry(payloadBytes, tags, label) {
       }
 
       const result = await response.json();
-      return result?.id || id;
+      if (result?.id && result.id !== id) {
+        throw new Error(
+          `Bundler returned mismatched TX ID for "${label}": expected ${id}, got ${result.id}`,
+        );
+      }
+      const finalId = result?.id || id;
+      if (!ARWEAVE_TX_ID_RE.test(finalId)) {
+        throw new Error(`Bundler returned invalid TX ID for "${label}": ${finalId}`);
+      }
+      return finalId;
     } catch (err) {
       if (attempt === MAX_RETRIES) {
         throw new Error(`Failed to upload "${label}" after ${MAX_RETRIES} attempts: ${err.message}`);
@@ -145,6 +177,15 @@ export async function deployPermaweb({ dryRun = false } = {}) {
 
   console.log(`\n[*] Memory Chain — Arweave Permaweb Deployment`);
   console.log(`[*] Found ${files.length} files in dist/`);
+
+  const wellKnownFiles = files.filter((f) => f.relPath.startsWith('.well-known/'));
+  if (wellKnownFiles.length > 0) {
+    console.log(
+      `[*] Including .well-known verification files (${wellKnownFiles.length}): ${wellKnownFiles
+        .map((f) => f.relPath)
+        .join(', ')}`,
+    );
+  }
 
   // 1. Pre-flight size check: every file must fit inside ArDrive Turbo's free ANS-104 limit (< 95 KB)
   let maxFileBytes = 0;
@@ -187,8 +228,9 @@ export async function deployPermaweb({ dryRun = false } = {}) {
       const contentType = getMimeType(file.relPath);
       const cacheKey = `${contentType}:${sha256Hex(rawBytes)}`;
 
-      if (!dryRun && cache[cacheKey]) {
-        manifestPaths[file.relPath] = { id: cache[cacheKey] };
+      const cachedId = cache[cacheKey];
+      if (!dryRun && typeof cachedId === 'string' && ARWEAVE_TX_ID_RE.test(cachedId)) {
+        manifestPaths[file.relPath] = { id: cachedId };
         cachedCount += 1;
         continue;
       }
@@ -233,6 +275,12 @@ export async function deployPermaweb({ dryRun = false } = {}) {
   const sortedPaths = {};
   for (const key of Object.keys(manifestPaths).sort()) {
     sortedPaths[key] = manifestPaths[key];
+  }
+
+  for (const wkFile of wellKnownFiles) {
+    if (!sortedPaths[wkFile.relPath]?.id) {
+      throw new Error(`Missing .well-known verification file "${wkFile.relPath}" in manifest paths!`);
+    }
   }
 
   const manifestObject = {
