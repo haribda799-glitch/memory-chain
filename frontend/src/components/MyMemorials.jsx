@@ -220,7 +220,7 @@ function MyMemorialItem({ mem, now, contractOwner, onRefetch, onUpdateMemorial }
       tokenId={mem.tokenId}
       petName={mem.petName}
       arweaveUri={mem.arweaveUri}
-      arweaveTxId={mem.arweaveTxId}
+      arweaveTxId={mem.arweaveTxId || mem.arweaveUri}
       createdAt={mem.createdAt}
       isPublic={Boolean(localIsPublic)}
       isHidden={mem.isHidden}
@@ -232,6 +232,8 @@ function MyMemorialItem({ mem, now, contractOwner, onRefetch, onUpdateMemorial }
       species={mem.species}
       category={mem.category}
       breed={mem.breed}
+      metadata={mem.metadata}
+      isMetadataLoaded={mem.isMetadataLoaded}
       memorial={mem}
       contractOwner={contractOwner}
       reportWeight={mem.reportWeight}

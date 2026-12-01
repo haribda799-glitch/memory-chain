@@ -328,6 +328,7 @@ export function useMemorials({
             const { photoUrl, story, species, breed, category } =
               extractMetadataSummary(metadata);
             const fallbackStory = metadata ? '' : 'Metadata temporarily unavailable';
+            const isMetadataLoaded = shouldSkipFetch ? true : Boolean(metadata);
 
             return {
               id: c.id,
@@ -346,7 +347,7 @@ export function useMemorials({
               category,
               species,
               breed,
-              isMetadataLoaded: true,
+              isMetadataLoaded,
               isMetadataLoading: false,
               isMetaLoading: false,
               isLoadingMetadata: false,

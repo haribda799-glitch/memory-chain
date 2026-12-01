@@ -1,6 +1,6 @@
 import { useParams, Link } from 'react-router-dom';
 import { useReadContract } from 'wagmi';
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useMemo } from 'react';
 import { CONTRACT_ABI } from '../config/contract';
 import { ACTIVE_CHAIN, getContractAddress, getExplorerUrl } from '../config/chains';
 import {
@@ -9,11 +9,12 @@ import {
   getArweaveExplorerUrl,
   isMockTxId,
   isValidArweaveTxId,
-  resolveSafeArweaveImageUrl,
+  resolveSafeArweaveImageCandidates,
   TESTNET_TEMPORARY_STORAGE_NOTICE,
 } from '../utils/arweave';
 import { useActiveWallet } from '../hooks/useActiveWallet';
 import LightCandleModal from './LightCandleModal';
+import MemorialFallbackPortrait from './MemorialFallbackPortrait';
 import ReportModal from './ReportModal';
 import ShareModal from './ShareModal';
 import { parseMemorial } from '../utils/memorialParser';
@@ -29,8 +30,6 @@ import { parseMemorial } from '../utils/memorialParser';
  */
 const ARCH_OUTER_RADIUS = '50% 50% 1rem 1rem / 40% 40% 1rem 1rem';
 const ARCH_INNER_RADIUS = '50% 50% 0.75rem 0.75rem / 40% 40% 0.75rem 0.75rem';
-
-const FALLBACK_PORTRAIT = 'https://images.unsplash.com/photo-1544568100-847a948585b9?auto=format&fit=crop&w=800&q=80';
 
 // Placeholder values entered in the creation form that must never be displayed.
 const EMPTY_TRAIT_VALUES = new Set(['', 'no', 'none', 'n/a', 'na', 'unknown', '-', '—', 'null', 'undefined']);
@@ -144,7 +143,6 @@ export default function MemorialPage() {
   const [metadata, setMetadata] = useState(null);
   const [isMetaLoading, setIsMetaLoading] = useState(true);
   const [isImageLoaded, setIsImageLoaded] = useState(false);
-  const [hasImageError, setHasImageError] = useState(false);
   const [showCandleModal, setShowCandleModal] = useState(false);
   const [showReportModal, setShowReportModal] = useState(false);
   const [showShareModal, setShowShareModal] = useState(false);
@@ -411,7 +409,6 @@ export default function MemorialPage() {
   useEffect(() => {
     setMetadata(null);
     setIsImageLoaded(false);
-    setHasImageError(false);
 
     if (!isValidIdParam) {
       setIsMetaLoading(false);
@@ -456,6 +453,51 @@ export default function MemorialPage() {
     };
   }, [id, isValidIdParam, isLoading, parsedMemorial?.arweaveUri, parsedMemorial?.isBanned]);
 
+  // Resolve portrait through trusted Arweave gateways / own optimistic cache (all hooks stay above early returns)
+  const rawImageField = typeof metadata?.image === 'string' ? metadata.image.trim() : '';
+  const isBannedMemorial = Boolean(parsedMemorial?.isBanned);
+  const imageCandidates = useMemo(
+    () => (isBannedMemorial ? [] : resolveSafeArweaveImageCandidates(rawImageField)),
+    [rawImageField, isBannedMemorial],
+  );
+  const portraitIdentityKey = `${id || ''}::${parsedMemorial?.arweaveUri || ''}::${rawImageField}::${isBannedMemorial ? '1' : '0'}`;
+  const [prevPortraitKey, setPrevPortraitKey] = useState(portraitIdentityKey);
+  const [gatewayIdx, setGatewayIdx] = useState(0);
+  const [allGatewaysFailed, setAllGatewaysFailed] = useState(false);
+  const portraitImgRef = useRef(null);
+
+  if (prevPortraitKey !== portraitIdentityKey) {
+    setPrevPortraitKey(portraitIdentityKey);
+    setGatewayIdx(0);
+    setAllGatewaysFailed(false);
+    setIsImageLoaded(false);
+  }
+
+  const showFallbackPortrait =
+    !isMetaLoading && (imageCandidates.length === 0 || allGatewaysFailed);
+  const portraitSrc =
+    isMetaLoading || showFallbackPortrait
+      ? ''
+      : imageCandidates[gatewayIdx] || imageCandidates[0] || '';
+
+  useEffect(() => {
+    if (!portraitSrc) return;
+    const el = portraitImgRef.current;
+    if (el && el.complete && el.naturalWidth > 0) {
+      setIsImageLoaded(true);
+    }
+  }, [portraitSrc, portraitIdentityKey]);
+
+  const handlePortraitError = () => {
+    if (gatewayIdx + 1 < imageCandidates.length) {
+      setIsImageLoaded(false);
+      setGatewayIdx((idx) => idx + 1);
+      return;
+    }
+    setAllGatewaysFailed(true);
+    setIsImageLoaded(true);
+  };
+
   if (isValidIdParam && isLoading) {
     return (
       <div className="pt-[4.5rem] sm:pt-24 md:pt-32 pb-12 md:pb-16 min-h-screen bg-[#fbf9f6] animate-pulse">
@@ -488,11 +530,6 @@ export default function MemorialPage() {
   const handleShare = () => {
     setShowShareModal(true);
   };
-
-  // Resolve image strictly through validated Arweave gateway / own optimistic cache
-  const imageUrl = resolveSafeArweaveImageUrl(metadata?.image);
-  const showFallbackPortrait = !isMetaLoading && (!imageUrl || hasImageError);
-  const portraitSrc = showFallbackPortrait ? FALLBACK_PORTRAIT : imageUrl;
 
   const attributes  = Array.isArray(metadata?.attributes) ? metadata.attributes : [];
   const findAttr    = (trait) => attributes.find((a) => a?.trait_type === trait)?.value;
@@ -652,27 +689,33 @@ export default function MemorialPage() {
                   style={{ borderRadius: ARCH_OUTER_RADIUS }}
                 >
                   <div className="relative w-full h-full overflow-hidden md:[border-radius:137px_137px_0.75rem_0.75rem]! lg:[border-radius:153px_153px_0.75rem_0.75rem]!" style={{ borderRadius: ARCH_INNER_RADIUS }}>
-                    {(isMetaLoading || (!isImageLoaded && !hasImageError)) && (
+                    {(isMetaLoading || (!isImageLoaded && !showFallbackPortrait)) && (
                       <div
                         aria-hidden="true"
                         className="absolute inset-0 bg-[#efeeeb] animate-pulse"
                       />
                     )}
-                    {!isMetaLoading && portraitSrc && (
-                      <img
-                        alt={petName ? `Memorial for ${petName}` : 'Pet portrait'}
-                        className={`w-full h-full object-cover transition-opacity duration-300 ${
-                          isImageLoaded || hasImageError ? 'opacity-100' : 'opacity-0'
-                        }`}
-                        src={portraitSrc}
-                        onLoad={() => setIsImageLoaded(true)}
-                        onError={(e) => {
-                          setHasImageError(true);
-                          if (e.currentTarget.src !== FALLBACK_PORTRAIT) {
-                            e.currentTarget.src = FALLBACK_PORTRAIT;
-                          }
-                        }}
+                    {showFallbackPortrait ? (
+                      <MemorialFallbackPortrait
+                        label={petName ? `Memorial portrait placeholder for ${petName}` : 'Memorial portrait placeholder'}
+                        compact
                       />
+                    ) : (
+                      !isMetaLoading &&
+                      portraitSrc && (
+                        <img
+                          key={portraitSrc}
+                          ref={portraitImgRef}
+                          alt={petName ? `Memorial for ${petName}` : 'Pet portrait'}
+                          decoding="async"
+                          className={`w-full h-full object-cover transition-opacity duration-300 ${
+                            isImageLoaded ? 'opacity-100' : 'opacity-0'
+                          }`}
+                          src={portraitSrc}
+                          onLoad={() => setIsImageLoaded(true)}
+                          onError={handlePortraitError}
+                        />
+                      )
                     )}
                     {/* Warm bottom-up vignette so the altar flame reads with depth */}
                     <div

@@ -576,3 +576,94 @@
   4. В `frontend/src/components/MemorialPage.jsx` отладочный `console.log('🕯️ DEBUG CANDLE:')` ограничен проверкой `import.meta.env.DEV`.
 - **Проверка ограничений Permaweb-билда:**
   - Незначительный прирост `index.html` (+45 байт); `dist/index.html` и все JS-чанки строго укладываются в лимиты Permaweb `<= 90 KB` / `<= 95 KB`.
+
+---
+
+### [BUG-009] Пустые серые прямоугольники вместо фото в `Gallery` после перехода со страницы мемориала (гонка состояния `<img>`, ленивый рендер в Firefox и отсутствие fallback-шлюзов Arweave) — [DEPLOYED]
+
+- **ID:** `BUG-009`
+- **Статус:** `[DEPLOYED]` (`2026-12-01`, Manifest TX ID: `Sk3vuLRy_Rj6A0j_Srghr-SFL9evoo1teHoygw3PNMc` — исправлена синхронизация состояния `<img>` и добавлена проверка `imgRef.current.complete && imgRef.current.naturalWidth > 0` в `MemorialCard.jsx`, реализован многошлюзовый fallback `turbo-gateway.com` → `arweave.net` → `g8way.io` для JSON и изображений при сохранении валидации 43-символьного TX ID из `SEC-001`, убран `loading="lazy"`, исправлен флаг `isMetadataLoaded` в `useMemorials.js`, унифицирована передача `metadata` / `isMetadataLoaded` / `arweaveTxId` в `Gallery.jsx` и `MyMemorials.jsx`)
+- **Приоритет:** `High` (Rendering / Media Reliability & Arweave Gateway Resilience)
+- **Роут / Область:** Общая галерея `/#/` (`Gallery.jsx`), `My Memorials` `/#/my` (`MyMemorials.jsx`), карточка `MemorialCard.jsx`, загрузка данных (`useMemorials.js`, `arweave.js`)
+- **Затронутые файлы:**
+  - `frontend/src/utils/arweave.js`
+  - `frontend/src/utils/useMemorials.js`
+  - `frontend/src/components/Gallery.jsx`
+  - `frontend/src/components/MyMemorials.jsx`
+  - `frontend/src/components/MemorialCard.jsx`
+  - `frontend/src/utils/photoPipeline.test.js`
+
+- **Симптом:**
+  При переходе со страницы мемориала в общую `Gallery` метаданные из Arweave подгружаются (отображаются имя, годы жизни, порода и фильтры), но области фото на карточках остаются пустыми серыми прямоугольниками, а в консоли Firefox появляется `OpaqueResponseBlocking`; после перехода в `My Memorials` и возврата в `Gallery` фотографии появляются.
+
+- **Первопричина:**
+  1. **Перезапись состояния загруженного кэшированного `<img>` и отсутствие проверки `imgRef.current?.complete` (`MemorialCard.jsx`):** `useMemorials.js` предзагружает метаданные до сброса `isLoading`, поэтому `MemorialCard` монтируется уже с готовым `initialMeta` и строкой `displayImageUrl`. Пассивный `useEffect` после коммита безусловно сбрасывал `setIsImageLoaded(false)` и `setHasImageError(false)`: если браузер синхронно подставлял фото из кэша во время коммита (или после посещения страницы мемориала), повторный `onLoad` уже не приходил, а проверка `imgRef.current?.complete && imgRef.current?.naturalWidth > 0` отсутствовала — картинка навсегда оставалась с `opacity-0` под серым скелетоном `animate-pulse`.
+  2. **Разное поведение `loading="lazy"` + `opacity-0` в Firefox между `Gallery` и `My Memorials`:** в `Gallery.jsx` под шапкой с Hero (`min-h-[80vh]`) и блоком доверия карточки монтируются глубоко ниже первого экрана с `loading="lazy"` и `opacity-0`, где Firefox откладывает декодирование при `ScrollToTop`, тогда как в `MyMemorials.jsx` карточки сразу находятся в видимом viewport и прогревают HTTP-кэш браузера.
+  3. **Одиночный шлюз Arweave, `OpaqueResponseBlocking` и неполный `onError` (`MemorialCard.jsx`, `arweave.js`, `useMemorials.js`):** при возврате временного/некорректного не-image ответа (или 429/502/503 после редиректа с `turbo-gateway.com`) Firefox блокировал ответ (`OpaqueResponseBlocking`) и вызывал `onError`. В `MemorialCard` не было перебора доверенных Arweave-шлюзов (`turbo-gateway.com` → `arweave.net` → `g8way.io`), а `onError` переключался только на внешний `PLACEHOLDER` (`images.unsplash.com`). Кроме того, `useMemorials.js` ставил `isMetadataLoaded: true` даже когда `fetchSafeArweaveJson` возвращал `null`, блокируя повторную загрузку в карточке; в `Gallery.jsx` не передавались прямые пропсы `metadata` / `isMetadataLoaded`, а в `MyMemorials.jsx` передавался `arweaveTxId={mem.arweaveTxId}` (undefined) вместо fallback на `mem.arweaveUri`.
+
+- **Выполненное исправление:**
+  1. **`frontend/src/utils/arweave.js`:** добавлены `TRUSTED_ARWEAVE_GATEWAYS` (`turbo-gateway.com`, `arweave.net`, `g8way.io`), расширен `extractArweaveTxId` для `g8way.io` со строгим сохранением `ARWEAVE_TX_ID_RE = /^[A-Za-z0-9_-]{43}$/` (`SEC-001`), реализованы `getArweaveGatewayUrls` и `resolveSafeArweaveImageCandidates`, добавлен fallback по шлюзам и ограниченный по сессии кэш `validatedMetadataCache` в `fetchSafeArweaveJson` (с очисткой в `clearOptimisticArweaveCache`).
+  2. **`frontend/src/utils/useMemorials.js`, `Gallery.jsx`, `MyMemorials.jsx`:** `isMetadataLoaded` выставляется в `true` только при успешной загрузке `metadata` (или преднамеренном пропуске), а в `<MemorialCard>` унифицированно передаются `metadata`, `isMetadataLoaded` и `arweaveTxId`.
+  3. **`frontend/src/components/MemorialCard.jsx`:** синхронный сброс состояния изображения/шлюза (`gatewayIdx`, `allGatewaysFailed`, `placeholderFailed`, `isImageLoaded`) при изменении `metadata?.image` / `arweaveUri` / `tokenId`, проверка `imgRef.current?.complete && imgRef.current?.naturalWidth > 0` в `useEffect`, отказ от `loading="lazy"` (`decoding="async"` + `key={displayImageUrl}`), поочерёдный перебор шлюзов в `onError`, затем `PLACEHOLDER` и встроенный тёплый fallback-портрет (`showInlinePortrait`), если заблокированы все внешние URL.
+  4. **`frontend/src/utils/photoPipeline.test.js`:** добавлены unit-тесты на порядок шлюзов, сохранение `SEC-001` валидации и fallback `fetchSafeArweaveJson`.
+
+- **Проверка ограничений Permaweb-билда:**
+  - Новые npm-пакеты не добавлялись; подтверждено прохождение `node --test src/utils/photoPipeline.test.js`, `npm run lint` (`0 errors`), `npm run build` и `node scripts/deploy-permaweb.mjs --dry-run` (все чанки `<= 95 KB`).
+
+---
+
+### [SEO-001] Google Search Console, мета-теги, Canonical и Open Graph / Twitter Card в `index.html` — [DEPLOYED]
+
+- **ID:** `SEO-001`
+- **Статус:** `[DEPLOYED]` (`2026-12-01`, Manifest TX ID: `Sk3vuLRy_Rj6A0j_Srghr-SFL9evoo1teHoygw3PNMc` — добавлена верификация Google Search Console, статические `<title>`, `description`, `canonical`, полный блок Open Graph и Twitter Card с JPEG-превью `https://memorychain.ar.io/og-preview.jpg`, а также подключён `./favicon.svg`)
+- **Приоритет:** `Medium` (SEO / Social Previews & Search Indexing)
+- **Роут / Область:** Корневой HTML (`frontend/index.html`)
+- **Затронутые файлы:**
+  - `frontend/index.html`
+- **Выполненное исправление:**
+  1. Добавлен мета-тег подтверждения `<meta name="google-site-verification" content="zZxGjMxtTEvFTIbi91AACdmF1g3ZkdXIGVTaugi71SU" />`.
+  2. Прописаны статические `<title>` и `<meta name="description">` о вечном децентрализованном мемориале для питомцев на Arweave Permaweb и Base без подписок, а также `<link rel="canonical" href="https://memorychain.ar.io/" />`.
+  3. Настроены мета-теги Open Graph (`og:type`, `og:url`, `og:site_name`, `og:title`, `og:description`, `og:image`, `og:image:type="image/jpeg"`, `og:image:width="1200"`, `og:image:height="630"`, `og:image:alt`) и Twitter Card (`summary_large_image`) с абсолютным JPEG URL `https://memorychain.ar.io/og-preview.jpg`.
+  4. Иконка вкладки переключена на `./favicon.svg`.
+
+---
+
+### [SEO-002] Файлы индексации `robots.txt` и `sitemap.xml` для Permaweb — [DEPLOYED]
+
+- **ID:** `SEO-002`
+- **Статус:** `[DEPLOYED]` (`2026-12-01`, Manifest TX ID: `Sk3vuLRy_Rj6A0j_Srghr-SFL9evoo1teHoygw3PNMc` — созданы `frontend/public/robots.txt` и `frontend/public/sitemap.xml`, а также добавлен MIME-тип `.xml` в `deploy-permaweb.mjs`)
+- **Приоритет:** `Medium` (SEO / Crawler Discovery)
+- **Роут / Область:** Публичная статика (`frontend/public/`) и скрипт упаковки манифеста (`frontend/scripts/deploy-permaweb.mjs`)
+- **Затронутые файлы:**
+  - `frontend/public/robots.txt` *(новый файл)*
+  - `frontend/public/sitemap.xml` *(новый файл)*
+  - `frontend/scripts/deploy-permaweb.mjs`
+- **Выполненное исправление:**
+  1. Создан `frontend/public/robots.txt` (`User-agent: *`, `Allow: /`, `Sitemap: https://memorychain.ar.io/sitemap.xml`).
+  2. Создан `frontend/public/sitemap.xml` с корневым каноническим URL `https://memorychain.ar.io/`.
+  3. В `MIME_BY_EXT` скрипта `deploy-permaweb.mjs` добавлено сопоставление `'.xml': 'application/xml; charset=utf-8'`.
+
+---
+
+### [SEO-003] Перенос Web2-ассетов в Permaweb, замена favicon Vite и удаление неиспользуемого `WALLETCONNECT_METADATA` — [DEPLOYED]
+
+- **ID:** `SEO-003`
+- **Статус:** `[DEPLOYED]` (`2026-12-01`, Manifest TX ID: `Sk3vuLRy_Rj6A0j_Srghr-SFL9evoo1teHoygw3PNMc` — Hero-обложка сжата в `hero-bg.webp` и `og-preview.jpg` строго `<= 85 KB`, дефолтный favicon Vite заменён на логотип огонька свечи, убраны внешние ссылки `images.unsplash.com` / `lh3.googleusercontent.com` и удалён неиспользуемый `WALLETCONNECT_METADATA`)
+- **Приоритет:** `High` (Permaweb Self-Containment & Performance)
+- **Роут / Область:** Статические медиаресурсы, `Gallery.jsx`, `MemorialCard.jsx`, `MemorialPage.jsx`, `chains.js`
+- **Затронутые файлы:**
+  - `frontend/public/hero-bg.webp` *(новый файл, 1040×580, <= 85 KB)*
+  - `frontend/public/og-preview.jpg` *(новый файл, 1200×630, <= 85 KB)*
+  - `frontend/public/favicon.svg` *(обновлён)*
+  - `frontend/src/components/MemorialFallbackPortrait.jsx` *(новый файл)*
+  - `frontend/src/components/Gallery.jsx`
+  - `frontend/src/components/MemorialCard.jsx`
+  - `frontend/src/components/MemorialPage.jsx`
+  - `frontend/src/config/chains.js`
+- **Выполненное исправление:**
+  1. Исходная Hero-обложка загружена и сжата в два локальных файла в `frontend/public/` строго в лимите `<= 85 KB`: `hero-bg.webp` (`./hero-bg.webp` в `Gallery.jsx`) и `og-preview.jpg` (`1200×630` JPEG для превью в соцсетях).
+  2. Внешние fallback-ссылки `images.unsplash.com` полностью удалены из `MemorialCard.jsx` и `MemorialPage.jsx` — вместо них используется общий встроенный SVG/React-компонент `MemorialFallbackPortrait.jsx` без сторонних запросов (а в `MemorialPage.jsx` также подключён многошлюзовый перебор Arweave-шлюзов `resolveSafeArweaveImageCandidates` и проверка `portraitImgRef.current?.complete`).
+  3. Фиолетовый логотип Vite в `frontend/public/favicon.svg` заменён на компактный минималистичный SVG огонька свечи Memory Chain в тёплой золотисто-терракотовой палитре.
+  4. Из `frontend/src/config/chains.js` удалён неиспользуемый экспорт `WALLETCONNECT_METADATA`.
+- **Проверка ограничений Permaweb-билда:**
+  - `frontend/vite.config.js` (CSP и настройки чанкования) не изменялся; все новые файлы и JS-чанки проходят `deploy-permaweb.mjs --dry-run` (`<= 95 KB`).

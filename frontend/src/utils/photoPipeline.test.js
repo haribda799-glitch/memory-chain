@@ -14,12 +14,15 @@ import {
   createAndSignAns104DataItem,
   buildNftMetadata,
   getArweaveUrl,
+  getArweaveGatewayUrls,
   getArweaveExplorerUrl,
   resolveSafeArweaveImageUrl,
+  resolveSafeArweaveImageCandidates,
   sanitizeMemorialMetadata,
   fetchSafeArweaveJson,
   isValidArweaveTxId,
   ARWEAVE_GATEWAY,
+  TRUSTED_ARWEAVE_GATEWAYS,
 } from './arweave.js';
 
 function makeMagicBuffer(hexBytes, totalSize = 64) {
@@ -422,4 +425,94 @@ test('detectImageMimeFromBytes and preparePhotoSequentially reject SVG payloads 
     () => preparePhotoSequentially(disguisedFile, { wakeupDelayMs: 0 }),
     /SVG|Unsupported/i
   );
+});
+
+test('resolveSafeArweaveImageCandidates returns ordered trusted gateways and preserves SEC-001 validation', () => {
+  const validId = 'WRcLObZJuIiDLbGeO7GJOkgEle5cVbgsdwSPrEvCb8g';
+  const expected = [
+    `https://turbo-gateway.com/${validId}`,
+    `https://arweave.net/${validId}`,
+    `https://g8way.io/${validId}`,
+  ];
+
+  assert.deepEqual(TRUSTED_ARWEAVE_GATEWAYS, [
+    'https://turbo-gateway.com',
+    'https://arweave.net',
+    'https://g8way.io',
+  ]);
+  assert.deepEqual(resolveSafeArweaveImageCandidates(`ar://${validId}`), expected);
+  assert.deepEqual(resolveSafeArweaveImageCandidates(validId), expected);
+  assert.deepEqual(resolveSafeArweaveImageCandidates(`https://g8way.io/${validId}`), expected);
+  assert.deepEqual(getArweaveGatewayUrls(`https://arweave.net/${validId}?foo=bar`), expected);
+
+  for (const bad of [
+    'https://evil.com/WRcLObZJuIiDLbGeO7GJOkgEle5cVbgsdwSPrEvCb8g',
+    'https://g8way.io/short-id',
+    'data:image/svg+xml,<svg/>',
+    'javascript:alert(1)',
+    'ar://too-short',
+    12345,
+    null,
+  ]) {
+    assert.deepEqual(resolveSafeArweaveImageCandidates(bad), []);
+  }
+});
+
+test('fetchSafeArweaveJson falls back across trusted gateways on HTTP/network failure while still blocking 200 HTML/SVG', async () => {
+  const validId = 'WRcLObZJuIiDLbGeO7GJOkgEle5cVbgsdwSPrEvCb8g';
+  const attemptedUrls = [];
+
+  const recovered = await fetchSafeArweaveJson(validId, {
+    fetchImpl: async (url) => {
+      attemptedUrls.push(url);
+      if (url.startsWith('https://turbo-gateway.com/')) {
+        return new Response('Bad Gateway', { status: 502 });
+      }
+      if (url.startsWith('https://arweave.net/')) {
+        return new Response(
+          JSON.stringify({ name: 'Udger', image: `ar://${validId}`, species: 'Dog' }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      throw new Error('Unexpected 3rd gateway attempt');
+    },
+  });
+
+  assert.deepEqual(attemptedUrls, [
+    `https://turbo-gateway.com/${validId}`,
+    `https://arweave.net/${validId}`,
+  ]);
+  assert.equal(recovered.name, 'Udger');
+  assert.equal(recovered.image, `ar://${validId}`);
+
+  // Network error on 1st + 2nd gateway falls back to 3rd gateway (g8way.io)
+  const networkAttempted = [];
+  const recoveredThird = await fetchSafeArweaveJson(validId, {
+    fetchImpl: async (url) => {
+      networkAttempted.push(url);
+      if (url.startsWith('https://g8way.io/')) {
+        return new Response(
+          JSON.stringify({ name: 'Basia', image: `ar://${validId}` }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      throw new Error('ECONNRESET');
+    },
+  });
+  assert.equal(networkAttempted.length, 3);
+  assert.equal(recoveredThird.name, 'Basia');
+
+  // 200 OK hostile HTML/SVG on first gateway must reject immediately without retrying fallbacks
+  const hostileAttempts = [];
+  const hostileRes = await fetchSafeArweaveJson(validId, {
+    fetchImpl: async (url) => {
+      hostileAttempts.push(url);
+      return new Response('<html><script>alert(1)</script></html>', {
+        status: 200,
+        headers: { 'content-type': 'text/html' },
+      });
+    },
+  });
+  assert.equal(hostileRes, null);
+  assert.equal(hostileAttempts.length, 1);
 });

@@ -39,18 +39,6 @@ export const WALLETCONNECT_PROJECT_ID = String(
   env.VITE_WALLETCONNECT_PROJECT_ID || '96ccb08c5be90c8a525d03c5c2723a8a',
 ).trim();
 
-// Canonical dApp metadata for WalletConnect Verify API (resolved dynamically from current gateway origin)
-export const WALLETCONNECT_METADATA = {
-  name: 'Memory Chain',
-  description: 'Memory Chain — Decentralized pet memorial on the blockchain.',
-  url: typeof window !== 'undefined' ? window.location.origin : 'https://memorychain.ar.io',
-  icons: [
-    typeof window !== 'undefined'
-      ? `${window.location.origin}/favicon.svg`
-      : 'https://memorychain.ar.io/favicon.svg',
-  ],
-};
-
 // Wagmi config strictly via @privy-io/wagmi without manual connectors array.
 // In mainnet mode, configuring [base] guarantees all public contract reads target Base Mainnet (8453).
 export const wagmiConfig = createConfig({

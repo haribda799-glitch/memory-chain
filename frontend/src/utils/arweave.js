@@ -35,9 +35,15 @@ export const TURBO_FREE_MAX_BYTES = 100 * 1024; // 100 KB free ANS-104 limit on 
 export const MAX_TURBO_PHOTO_BYTES = 95_000;    // <= 95 KB target for image payload
 
 // Primary gateway (`turbo-gateway.com`) serves ANS-104 DataItems at 0ms immediately after upload
-// AND serves all settled Arweave L1 transactions; `arweave.net` is the L1 fallback gateway.
+// AND serves all settled Arweave L1 transactions; `arweave.net` and `g8way.io` serve as trusted fallbacks.
 export const ARWEAVE_GATEWAY = 'https://turbo-gateway.com';
 export const ARWEAVE_L1_GATEWAY = 'https://arweave.net';
+export const ARWEAVE_G8WAY_GATEWAY = 'https://g8way.io';
+export const TRUSTED_ARWEAVE_GATEWAYS = Object.freeze([
+  ARWEAVE_GATEWAY,
+  ARWEAVE_L1_GATEWAY,
+  ARWEAVE_G8WAY_GATEWAY,
+]);
 export const ARWEAVE_EXPLORER_BASE_URL = 'https://viewblock.io/arweave/tx';
 export const ARWEAVE_TX_ID_RE = /^[A-Za-z0-9_-]{43}$/;
 export const ALLOWED_IMAGE_MIMES = new Set([
@@ -63,6 +69,8 @@ const MOCK_STORAGE_PREFIX = 'mc_mock_ar_';
 const OPTIMISTIC_STORAGE_PREFIX = 'mc_opt_ar_';
 const mockMemoryStore = new Map();       // legacy mockId -> data URL / JSON string
 const optimisticMemoryStore = new Map(); // real Arweave txId -> data URL / JSON string
+const validatedMetadataCache = new Map(); // txId -> sanitized memorial metadata JSON (session-bounded)
+const MAX_VALIDATED_META_CACHE = 200;
 
 export function isMockTxId(txId) {
   return typeof txId === 'string' && /^mock_[A-Za-z0-9_-]+$/.test(txId);
@@ -102,7 +110,7 @@ export function extractArweaveTxId(uriOrId) {
 
   if (/^https?:\/\//i.test(clean)) {
     const gatewayMatch = clean.match(
-      /^https?:\/\/(?:[\w-]+\.)?(?:arweave\.net|turbo-gateway\.com|ar-io\.dev)\/([A-Za-z0-9_-]{43})(?:[/?#].*)?$/i
+      /^https?:\/\/(?:[\w-]+\.)?(?:arweave\.net|turbo-gateway\.com|g8way\.io|ar-io\.dev)\/([A-Za-z0-9_-]{43})(?:[/?#].*)?$/i
     );
     return gatewayMatch ? gatewayMatch[1] : '';
   }
@@ -160,6 +168,7 @@ function setOptimisticCacheEntry(txId, value) {
 export function clearOptimisticArweaveCache() {
   optimisticMemoryStore.clear();
   mockMemoryStore.clear();
+  validatedMetadataCache.clear();
   if (typeof window === 'undefined' || !window.localStorage) return;
   try {
     const keysToRemove = [];
@@ -234,6 +243,43 @@ export function getArweaveFallbackUrl(txId) {
   return `${ARWEAVE_L1_GATEWAY}/${normalizedId}`;
 }
 
+/**
+ * Returns the ordered list of strictly validated, trusted gateway URLs (and optional optimistic cache)
+ * for an Arweave transaction ID or `ar://` URI, enabling resilient multi-gateway fallback.
+ */
+export function getArweaveGatewayUrls(
+  txId,
+  { includeOptimisticCache = true, imageOnlyCache = false } = {}
+) {
+  const normalizedId = extractArweaveTxId(txId);
+  if (!normalizedId) return [];
+
+  if (ALLOW_LEGACY_MOCK && isMockTxId(normalizedId)) {
+    const mockUrl = resolveMockUrl(normalizedId);
+    return mockUrl ? [mockUrl] : [];
+  }
+  if (!ARWEAVE_TX_ID_RE.test(normalizedId)) return [];
+
+  const urls = [];
+  if (includeOptimisticCache) {
+    const cached = getOptimisticCacheEntry(normalizedId);
+    if (cached) {
+      if (imageOnlyCache) {
+        if (/^data:image\/(?:jpeg|png|webp|gif|avif|bmp);base64,/i.test(cached)) {
+          urls.push(cached);
+        }
+      } else {
+        urls.push(cached.startsWith('data:') ? cached : jsonToDataUrl(cached));
+      }
+    }
+  }
+
+  for (const gateway of TRUSTED_ARWEAVE_GATEWAYS) {
+    urls.push(`${gateway}/${normalizedId}`);
+  }
+  return urls;
+}
+
 /** Returns a safe ViewBlock Arweave explorer URL for validated 43-char transaction IDs. */
 export function getArweaveExplorerUrl(txId) {
   const normalizedId = extractArweaveTxId(txId);
@@ -242,14 +288,23 @@ export function getArweaveExplorerUrl(txId) {
 }
 
 /**
+ * Resolves `metadata.image` to ordered candidate URLs across trusted Arweave gateways
+ * (`turbo-gateway.com` -> `arweave.net` -> `g8way.io`) plus safe optimistic image cache.
+ */
+export function resolveSafeArweaveImageCandidates(rawImage) {
+  if (typeof rawImage !== 'string') return [];
+  const trimmed = rawImage.trim();
+  if (!trimmed) return [];
+  return getArweaveGatewayUrls(trimmed, { includeOptimisticCache: true, imageOnlyCache: true });
+}
+
+/**
  * Resolves `metadata.image` strictly to a validated Arweave gateway URL or own optimistic cache.
  * Blocks non-strings, external URLs, and arbitrary `data:` / `javascript:` payloads.
  */
 export function resolveSafeArweaveImageUrl(rawImage) {
-  if (typeof rawImage !== 'string') return '';
-  const trimmed = rawImage.trim();
-  if (!trimmed) return '';
-  return getArweaveUrl(trimmed);
+  const candidates = resolveSafeArweaveImageCandidates(rawImage);
+  return candidates[0] || '';
 }
 
 /**
@@ -335,112 +390,144 @@ export function isSvgOrXmlBuffer(buffer) {
 }
 
 /**
- * Safely fetches and sanitizes JSON metadata from Arweave with strict Content-Type checks,
- * timeout, and streaming byte-size abort (`maxBytes` default 64 KB).
+ * Safely fetches and sanitizes JSON metadata from Arweave with trusted gateway fallback,
+ * strict Content-Type checks, timeout, and streaming byte-size abort (`maxBytes` default 64 KB).
  */
 export async function fetchSafeArweaveJson(
   txId,
-  { maxBytes = 65_536, timeoutMs = 5000, signal: externalSignal, fetchImpl = fetch } = {}
+  { maxBytes = 65_536, timeoutMs = 5000, signal: externalSignal, fetchImpl } = {}
 ) {
-  const url = getArweaveUrl(txId);
-  if (!url) return null;
+  const normalizedId = extractArweaveTxId(txId);
+  if (!normalizedId) return null;
 
-  if (url.startsWith('data:application/json')) {
+  const actualFetch = fetchImpl || fetch;
+  const useSessionCache = !fetchImpl;
+
+  if (
+    useSessionCache &&
+    ARWEAVE_TX_ID_RE.test(normalizedId) &&
+    validatedMetadataCache.has(normalizedId)
+  ) {
+    return validatedMetadataCache.get(normalizedId);
+  }
+
+  const candidateUrls = getArweaveGatewayUrls(txId, {
+    includeOptimisticCache: true,
+    imageOnlyCache: false,
+  });
+  if (candidateUrls.length === 0) return null;
+
+  const cacheValidated = (sanitized) => {
+    if (useSessionCache && ARWEAVE_TX_ID_RE.test(normalizedId) && sanitized) {
+      if (validatedMetadataCache.size >= MAX_VALIDATED_META_CACHE) {
+        const oldestKey = validatedMetadataCache.keys().next().value;
+        if (oldestKey !== undefined) validatedMetadataCache.delete(oldestKey);
+      }
+      validatedMetadataCache.set(normalizedId, sanitized);
+    }
+    return sanitized;
+  };
+
+  for (const url of candidateUrls) {
+    if (url.startsWith('data:application/json')) {
+      try {
+        const commaIdx = url.indexOf(',');
+        if (commaIdx === -1) continue;
+        const header = url.slice(0, commaIdx);
+        const encoded = url.slice(commaIdx + 1);
+        const rawText = header.includes(';base64')
+          ? atob(encoded)
+          : decodeURIComponent(encoded);
+        if (utf8Encoder.encode(rawText).byteLength > maxBytes) continue;
+        return cacheValidated(sanitizeMemorialMetadata(JSON.parse(rawText)));
+      } catch {
+        continue;
+      }
+    }
+
+    if (externalSignal?.aborted) return null;
+
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const onExternalAbort = () => controller?.abort();
+    if (externalSignal && controller) {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+
     try {
-      const commaIdx = url.indexOf(',');
-      if (commaIdx === -1) return null;
-      const header = url.slice(0, commaIdx);
-      const encoded = url.slice(commaIdx + 1);
-      const rawText = header.includes(';base64')
-        ? atob(encoded)
-        : decodeURIComponent(encoded);
-      if (utf8Encoder.encode(rawText).byteLength > maxBytes) return null;
-      return sanitizeMemorialMetadata(JSON.parse(rawText));
-    } catch {
-      return null;
-    }
-  }
+      const res = await actualFetch(url, {
+        ...(controller ? { signal: controller.signal } : {}),
+        headers: { Accept: 'application/json, text/plain' },
+      });
+      if (!res || !res.ok) continue;
 
-  if (externalSignal?.aborted) return null;
-
-  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  const onExternalAbort = () => controller?.abort();
-  if (externalSignal && controller) {
-    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
-  }
-  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
-
-  try {
-    const res = await fetchImpl(url, {
-      ...(controller ? { signal: controller.signal } : {}),
-      headers: { Accept: 'application/json, text/plain' },
-    });
-    if (!res || !res.ok) return null;
-
-    const ct = String(res.headers?.get?.('content-type') || '').toLowerCase();
-    if (ct) {
-      if (
-        ct.includes('text/html') ||
-        ct.includes('svg') ||
-        ct.includes('xml') ||
-        ct.includes('javascript')
-      ) {
-        controller?.abort();
-        return null;
-      }
-      if (
-        !ct.includes('application/json') &&
-        !ct.includes('text/plain') &&
-        !ct.includes('application/octet-stream')
-      ) {
-        controller?.abort();
-        return null;
-      }
-    }
-
-    const clRaw = res.headers?.get?.('content-length');
-    if (clRaw !== null && clRaw !== undefined && clRaw !== '') {
-      const cl = Number(clRaw);
-      if (Number.isFinite(cl) && cl > maxBytes) {
-        controller?.abort();
-        return null;
-      }
-    }
-
-    let text = '';
-    if (res.body && typeof res.body.getReader === 'function') {
-      const reader = res.body.getReader();
-      const chunks = [];
-      let totalBytes = 0;
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (!value || value.byteLength === 0) continue;
-        totalBytes += value.byteLength;
-        if (totalBytes > maxBytes) {
-          try { await reader.cancel(); } catch {}
+      const ct = String(res.headers?.get?.('content-type') || '').toLowerCase();
+      if (ct) {
+        if (
+          ct.includes('text/html') ||
+          ct.includes('svg') ||
+          ct.includes('xml') ||
+          ct.includes('javascript')
+        ) {
           controller?.abort();
           return null;
         }
-        chunks.push(value);
+        if (
+          !ct.includes('application/json') &&
+          !ct.includes('text/plain') &&
+          !ct.includes('application/octet-stream')
+        ) {
+          controller?.abort();
+          return null;
+        }
       }
-      const combined = concatUint8Arrays(...chunks);
-      text = new TextDecoder('utf-8').decode(combined);
-    } else {
-      text = await res.text();
-      if (utf8Encoder.encode(text).byteLength > maxBytes) return null;
-    }
 
-    const parsed = JSON.parse(text);
-    return sanitizeMemorialMetadata(parsed);
-  } catch {
-    return null;
-  } finally {
-    if (timer) clearTimeout(timer);
-    if (externalSignal && onExternalAbort) {
-      externalSignal.removeEventListener('abort', onExternalAbort);
+      const clRaw = res.headers?.get?.('content-length');
+      if (clRaw !== null && clRaw !== undefined && clRaw !== '') {
+        const cl = Number(clRaw);
+        if (Number.isFinite(cl) && cl > maxBytes) {
+          controller?.abort();
+          return null;
+        }
+      }
+
+      let text = '';
+      if (res.body && typeof res.body.getReader === 'function') {
+        const reader = res.body.getReader();
+        const chunks = [];
+        let totalBytes = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value || value.byteLength === 0) continue;
+          totalBytes += value.byteLength;
+          if (totalBytes > maxBytes) {
+            try { await reader.cancel(); } catch {}
+            controller?.abort();
+            return null;
+          }
+          chunks.push(value);
+        }
+        const combined = concatUint8Arrays(...chunks);
+        text = new TextDecoder('utf-8').decode(combined);
+      } else {
+        text = await res.text();
+        if (utf8Encoder.encode(text).byteLength > maxBytes) return null;
+      }
+
+      const parsed = JSON.parse(text);
+      return cacheValidated(sanitizeMemorialMetadata(parsed));
+    } catch {
+      continue;
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (externalSignal && onExternalAbort) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
     }
   }
+
+  return null;
 }
 
 // ── Per-memorial epitaph cache ───────────────────────────────

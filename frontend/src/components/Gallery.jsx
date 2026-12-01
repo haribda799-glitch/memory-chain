@@ -80,12 +80,14 @@ export default function Gallery() {
           tokenId: m.tokenId || m.id,
           petName: String(m.petName || ''),
           arweaveUri: String(m.arweaveUri || ''),
+          arweaveTxId: String(m.arweaveUri || ''),
           createdAt: Number(m.createdAt || 0),
           isPublic: m.isPublic,
           isHidden: m.isHidden,
           isBanned: m.isBanned,
           isFlagged: m.isFlagged,
           owner: m.owner,
+          photoUrl: m.photoUrl || null,
           metadata: m.metadata,
           isMetadataLoaded: Boolean(m.isMetadataLoaded),
           candleExpiresAt: Number(m.candleExpiresAt ?? m.candle_expires_at ?? 0),
@@ -186,7 +188,7 @@ export default function Gallery() {
           <img
             alt="Hero background"
             className="w-full h-full object-cover object-center md:object-[62%_center] opacity-95 max-md:object-[48%_25%] max-md:opacity-100"
-            src="https://lh3.googleusercontent.com/aida-public/AB6AXuDu5JCtYBQCGHxS5qbJCGOcTajrmvY_TBDdGeeEONM6t7A2e7Co2fBYROf8rqlRuRBZOgGJHLOQYnwaqJhdJyicxxv_bWDSDp5NBZN_dCxjVw3FETh7zEqKtVabByMFexHpU_4JLG1SDV48ugDHNzaREVwVxpZK3gFiM594mZbD_QCAoRU4-5MoIFmMb7NB6ZWuG40qCqSVnTCvEkEyHNpAId4jLjrLXDfS65tenaRaX1ObCg_b_gC5spbXOOoelVF_H6oHcxil0q8"
+            src="./hero-bg.webp"
           />
           {/* Desktop side gradient (md+ only) */}
           <div className="absolute inset-0 bg-gradient-to-r from-[#FAF6F0]/95 via-[#FAF6F0]/75 via-35% to-transparent to-52% max-md:hidden" />
@@ -397,6 +399,8 @@ export default function Gallery() {
                       species={item.species}
                       category={item.category}
                       breed={item.breed}
+                      metadata={item.metadata}
+                      isMetadataLoaded={item.isMetadataLoaded}
                       memorial={item}
                       candleExpiresAt={item.candleExpiresAt}
                       totalCandlesLit={item.totalCandlesLit}

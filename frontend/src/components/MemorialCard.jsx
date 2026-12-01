@@ -1,10 +1,10 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useMemo } from 'react';
 import { Link } from 'react-router-dom';
 import { useReadContract, useWriteContract, useChainId, usePublicClient, useSwitchChain } from 'wagmi';
 import {
   fetchSafeArweaveJson,
   isValidArweaveTxId,
-  resolveSafeArweaveImageUrl,
+  resolveSafeArweaveImageCandidates,
   sanitizeMemorialMetadata,
 } from '../utils/arweave';
 import { CONTRACT_ABI } from '../config/contract';
@@ -20,9 +20,8 @@ import {
 } from '../utils/mobileWallet';
 import CandleAltar from './CandleAltar';
 import LightCandleModal from './LightCandleModal';
+import MemorialFallbackPortrait from './MemorialFallbackPortrait';
 import ReportModal from './ReportModal';
-
-const PLACEHOLDER = 'https://images.unsplash.com/photo-1544568100-847a948585b9?auto=format&fit=crop&w=800&q=80';
 
 export default function MemorialCard({
   tokenId,
@@ -43,6 +42,8 @@ export default function MemorialCard({
   species: propSpecies,
   category: propCategory,
   breed: propBreed,
+  metadata: propMetadata,
+  isMetadataLoaded: propIsMetadataLoaded,
   memorial,
   contractOwner: propContractOwner,
   reportWeight: propReportWeight,
@@ -58,15 +59,18 @@ export default function MemorialCard({
   const isPublic = Boolean(isPublicRaw);
 
   const txId = arweaveUri || arweaveTxId || '';
-  const initialMeta = memorial?.isMetadataLoaded
-    ? (memorial.metadata ? sanitizeMemorialMetadata(memorial.metadata) : null)
-    : null;
-  const [metadata, setMetadata] = useState(initialMeta);
-  const [isMetaLoading, setIsMetaLoading] = useState(
-    Boolean(txId) && !memorial?.isMetadataLoaded && !isBanned && !isHidden && isValidArweaveTxId(txId),
+  const resolvedPropMetadata = propMetadata !== undefined ? propMetadata : memorial?.metadata;
+  const isPropMetaLoaded = Boolean(propIsMetadataLoaded ?? memorial?.isMetadataLoaded);
+
+  const sanitizedPropMetadata = useMemo(() => {
+    if (!isPropMetaLoaded) return undefined;
+    return resolvedPropMetadata ? sanitizeMemorialMetadata(resolvedPropMetadata) : null;
+  }, [isPropMetaLoaded, resolvedPropMetadata]);
+
+  const [fetchedMetadata, setFetchedMetadata] = useState(null);
+  const [isFetchingMeta, setIsFetchingMeta] = useState(
+    Boolean(txId) && !isPropMetaLoaded && !isBanned && !isHidden && isValidArweaveTxId(txId),
   );
-  const [isImageLoaded, setIsImageLoaded] = useState(false);
-  const [hasImageError, setHasImageError] = useState(false);
   const [isMenuOpen, setIsMenuOpen] = useState(false);
   const [showCandleModal, setShowCandleModal] = useState(false);
   const [showReportModal, setShowReportModal] = useState(false);
@@ -317,33 +321,29 @@ export default function MemorialCard({
 
   // Reuse already-loaded metadata from useMemorials; only fetch safely in standalone mode
   useEffect(() => {
-    setIsImageLoaded(false);
-    setHasImageError(false);
-
-    if (memorial?.isMetadataLoaded) {
-      setMetadata(memorial.metadata ? sanitizeMemorialMetadata(memorial.metadata) : null);
-      setIsMetaLoading(false);
+    if (isPropMetaLoaded) {
+      setIsFetchingMeta(false);
       return undefined;
     }
 
-    setMetadata(null);
+    setFetchedMetadata(null);
     if (!txId || isBannedEffective || !isValidArweaveTxId(txId)) {
-      setIsMetaLoading(false);
+      setIsFetchingMeta(false);
       return undefined;
     }
 
     let isCancelled = false;
-    setIsMetaLoading(true);
+    setIsFetchingMeta(true);
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
 
     fetchSafeArweaveJson(txId, {
       maxBytes: 65_536,
-      timeoutMs: 4000,
+      timeoutMs: 5000,
       ...(controller ? { signal: controller.signal } : {}),
     })
       .then((json) => {
         if (!isCancelled && json) {
-          setMetadata(json);
+          setFetchedMetadata(json);
         }
       })
       .catch((err) => {
@@ -351,7 +351,7 @@ export default function MemorialCard({
       })
       .finally(() => {
         if (!isCancelled) {
-          setIsMetaLoading(false);
+          setIsFetchingMeta(false);
         }
       });
 
@@ -359,12 +359,63 @@ export default function MemorialCard({
       isCancelled = true;
       if (controller) controller.abort();
     };
-  }, [txId, tokenId, isBannedEffective, memorial?.isMetadataLoaded, memorial?.metadata]);
+  }, [txId, tokenId, isBannedEffective, isPropMetaLoaded]);
+
+  const metadata = sanitizedPropMetadata !== undefined ? sanitizedPropMetadata : fetchedMetadata;
+  const isMetaLoading = isPropMetaLoaded ? false : isFetchingMeta;
 
   // --- Image ---
-  const imageUrl = resolveSafeArweaveImageUrl(metadata?.image);
-  const showFallbackImage = !isMetaLoading && (!imageUrl || hasImageError);
-  const displayImageUrl = showFallbackImage ? PLACEHOLDER : imageUrl;
+  const rawImageField =
+    typeof metadata?.image === 'string'
+      ? metadata.image.trim()
+      : typeof memorial?.photoUrl === 'string'
+        ? memorial.photoUrl.trim()
+        : '';
+  const imageCandidates = useMemo(
+    () => (isBannedEffective ? [] : resolveSafeArweaveImageCandidates(rawImageField)),
+    [rawImageField, isBannedEffective],
+  );
+
+  const imgRef = useRef(null);
+  const imageIdentityKey = `${tokenId}::${txId}::${rawImageField}::${isBannedEffective ? '1' : '0'}`;
+  const [prevImageIdentityKey, setPrevImageIdentityKey] = useState(imageIdentityKey);
+  const [gatewayIdx, setGatewayIdx] = useState(0);
+  const [allGatewaysFailed, setAllGatewaysFailed] = useState(false);
+  const [isImageLoaded, setIsImageLoaded] = useState(false);
+
+  // Synchronously reset gateway/error/loaded state whenever metadata?.image, arweaveUri, or tokenId changes
+  if (prevImageIdentityKey !== imageIdentityKey) {
+    setPrevImageIdentityKey(imageIdentityKey);
+    setGatewayIdx(0);
+    setAllGatewaysFailed(false);
+    setIsImageLoaded(false);
+  }
+
+  const hasValidImageCandidates = imageCandidates.length > 0;
+  const showFallbackPortrait = !isMetaLoading && (!hasValidImageCandidates || allGatewaysFailed);
+  const displayImageUrl =
+    isMetaLoading || showFallbackPortrait
+      ? ''
+      : imageCandidates[gatewayIdx] || imageCandidates[0] || '';
+
+  // Ensure browser-cached photos never stay hidden behind opacity-0 / pulse skeleton
+  useEffect(() => {
+    if (!displayImageUrl) return;
+    const el = imgRef.current;
+    if (el && el.complete && el.naturalWidth > 0) {
+      setIsImageLoaded(true);
+    }
+  }, [displayImageUrl, imageIdentityKey]);
+
+  const handleImageError = () => {
+    if (gatewayIdx + 1 < imageCandidates.length) {
+      setIsImageLoaded(false);
+      setGatewayIdx((idx) => idx + 1);
+      return;
+    }
+    setAllGatewaysFailed(true);
+    setIsImageLoaded(true);
+  };
 
   // --- Dates ---
   const attrs       = Array.isArray(metadata?.attributes) ? metadata.attributes : [];
@@ -405,28 +456,32 @@ export default function MemorialCard({
         {/* Photo Link */}
         <Link to={`/memorial/${tokenId}`} className="no-underline block shrink-0">
           <div className="relative h-64 shrink-0 overflow-hidden bg-[#efeeeb]">
-            {(isMetaLoading || (!isImageLoaded && !hasImageError)) && (
+            {(isMetaLoading || (!isImageLoaded && !showFallbackPortrait)) && (
               <div
                 aria-hidden="true"
                 className="absolute inset-0 bg-[#efeeeb] animate-pulse"
               />
             )}
-            {!isMetaLoading && displayImageUrl && (
-              <img
-                src={displayImageUrl}
-                alt={`Memorial for ${petName}`}
-                className={`w-full h-full object-cover transition-all duration-700 group-hover:scale-105 ${
-                  isImageLoaded || hasImageError ? 'opacity-100' : 'opacity-0'
-                }`}
-                loading="lazy"
-                onLoad={() => setIsImageLoaded(true)}
-                onError={(e) => {
-                  setHasImageError(true);
-                  if (e.currentTarget.src !== PLACEHOLDER) {
-                    e.currentTarget.src = PLACEHOLDER;
-                  }
-                }}
+            {showFallbackPortrait ? (
+              <MemorialFallbackPortrait
+                label={`Memorial portrait placeholder for ${petName || `Memorial #${tokenId}`}`}
               />
+            ) : (
+              !isMetaLoading &&
+              displayImageUrl && (
+                <img
+                  key={displayImageUrl}
+                  ref={imgRef}
+                  src={displayImageUrl}
+                  alt={`Memorial for ${petName}`}
+                  decoding="async"
+                  className={`w-full h-full object-cover transition-[transform,opacity] duration-500 group-hover:scale-105 ${
+                    isImageLoaded ? 'opacity-100' : 'opacity-0'
+                  }`}
+                  onLoad={() => setIsImageLoaded(true)}
+                  onError={handleImageError}
+                />
+              )
             )}
 
             {/* Top-Left Status Badge */}

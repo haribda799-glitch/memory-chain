@@ -49,6 +49,7 @@ const MIME_BY_EXT = {
   '.woff': 'font/woff',
   '.ttf': 'font/ttf',
   '.txt': 'text/plain; charset=utf-8',
+  '.xml': 'application/xml; charset=utf-8',
 };
 
 function getMimeType(filePath) {
